@@ -9,6 +9,7 @@ import jax.numpy as jnp
 jax.config.update("jax_enable_x64", True)
 
 from sklearn.model_selection import train_test_split
+from scipy.stats._distn_infrastructure import rv_continuous_frozen
 import matplotlib.pyplot as plt
 from iminuit import Minuit
 
@@ -239,23 +240,85 @@ class inference:
         # Displays results of the global fit
         print(f'fit: \n {mg}')
     
-    def perform_profile_scan(self, 
-                      parameter_name: str = '', 
-                      bound_range: tuple[float] = (0.0, 3.0), 
-                      fit_strategy: int = 2, 
-                      freeze_params: list[str] =[], 
+    def _to_test_statistic(self, scan_points, NLL_value_raw, focus_function):
+        """
+        Convert a raw (``subtract_min=False``) :meth:`~iminuit.Minuit.mnprofile`
+        scan into a test statistic.
+
+        ``focus_function=None`` -> LRS: subtract the scan's own minimum (the
+        usual profile likelihood ratio, referenced to the best fit found on
+        this grid).
+
+        ``focus_function=<frozen scipy dist>`` -> FTS: subtract a
+        focus-weighted marginal-likelihood denominator, computed as a Riemann
+        sum over the SAME grid points already scanned for the numerator
+        (``weight_i = focus.pdf(x_i) * mean grid spacing``) -- no additional
+        Minuit evaluations. Assumes ``scan_points`` is (approximately)
+        evenly spaced, as produced by ``np.linspace``-style grids.
+
+        Parameters
+        ----------
+        scan_points : array-like
+            Parameter values the NLL was profiled at.
+        NLL_value_raw : array-like
+            Profiled NLL values at ``scan_points``, NOT minimum-subtracted.
+        focus_function : rv_continuous_frozen or None
+            Focus distribution over the scanned parameter. ``None`` selects
+            LRS.
+
+        Returns
+        -------
+        np.ndarray
+            Test statistic values aligned with ``scan_points``.
+        """
+        NLL_value_raw = np.asarray(NLL_value_raw)
+        if focus_function is None:
+            return NLL_value_raw - NLL_value_raw.min()  # LRS
+
+        scan_points = np.asarray(scan_points)
+        log_L = -0.5 * NLL_value_raw
+
+        diffs = np.diff(scan_points)
+        dx = float(diffs.mean()) if diffs.size > 0 else 1.0
+        weights = focus_function.pdf(scan_points) * dx
+        weights /= weights.sum()
+
+        finite = np.isfinite(log_L)
+        if not finite.any():
+            denom_NLL_scale = np.inf
+        else:
+            log_shift = log_L[finite].max()
+            integral = np.sum(weights[finite] * np.exp(log_L[finite] - log_shift))
+            denom_NLL_scale = (
+                -2.0 * (np.log(integral) + log_shift) if integral > 0 else np.inf
+            )
+        return NLL_value_raw - denom_NLL_scale
+
+    def perform_profile_scan(self,
+                      parameter_name: str = '',
+                      bound_range: tuple[float] = (0.0, 3.0),
+                      grid: 'list[float] | None' = None,
+                      fit_strategy: int = 2,
+                      freeze_params: list[str] =[],
                       doStatOnly: bool = False,
                       isConstrainedNP: bool = False,
+                      focus_function: 'rv_continuous_frozen | None' = None,
+                      nullHypothesis: 'float | None' = None,
                       size: int = 100) -> tuple[list[float]]:
         """
-        Profile the NLL along `parameter_name` and plot the scan.
+        Profile the NLL along `parameter_name` and compute a test statistic.
 
         Parameters
         ----------
         parameter_name : str
             Name of the parameter to scan (must be in `list_parameters`).
         bound_range : (float, float)
-            Scan bounds for profile fit.
+            Scan bounds for profile fit. Ignored if `grid` is given.
+        grid : array-like or None
+            Explicit parameter values to scan at, overriding `bound_range`/
+            `size` (passed straight to `mnprofile(grid=...)`). Useful for
+            evaluating many scans (e.g. across toys) on an identical grid,
+            and is the grid FTS's Riemann-sum denominator integrates over.
         fit_strategy : int
             Minuit strategy for the profile scans.
         freeze_params : list[str] | None
@@ -265,20 +328,34 @@ class inference:
             (those after `num_unconstrained_params`) at their global-fit values.
         isConstrainedNP : bool
             If True, change the y-axis label to t_alpha; else use t_mu.
+        focus_function : rv_continuous_frozen or None
+            If None (default), the returned test statistic is LRS (the
+            standard profile likelihood ratio). If a frozen scipy
+            distribution is given, the returned test statistic is FTS
+            instead: the profiled NLL minus a focus-weighted marginal
+            likelihood denominator, computed as a Riemann sum over the same
+            scan grid (see :meth:`_to_test_statistic`).
+        nullHypothesis : float or None
+            If given, the full scan is still computed internally (FTS's
+            Riemann-sum denominator needs the whole grid regardless), but
+            only the `(scan_point, test_statistic_value)` closest to
+            `nullHypothesis` is returned instead of the full arrays.
         size : int
-            Number of scan points.
+            Number of scan points. Ignored if `grid` is given.
 
         Returns
         -------
-        scan_points : array-like
-            Parameter values at which the NLL was evaluated.
-        NLL_value : array-like
-            :math:`\\Delta NLL` values (minimum-subtracted).
-        scan_points_StatOnly : array-like, optional
+        scan_points : array-like or float
+            Parameter values at which the NLL was evaluated, or a single
+            value if `nullHypothesis` is given.
+        NLL_value : array-like or float
+            Test statistic values (LRS or FTS depending on `focus_function`),
+            or a single value if `nullHypothesis` is given.
+        scan_points_StatOnly : array-like or float, optional
             Returned only when ``doStatOnly=True``. Scan points for the
             stat-only curve.
-        NLL_value_StatOnly : array-like, optional
-            Returned only when ``doStatOnly=True``. :math:`\\Delta NLL`
+        NLL_value_StatOnly : array-like or float, optional
+            Returned only when ``doStatOnly=True``. Test statistic values
             for the stat-only curve.
 
         Raises
@@ -292,21 +369,31 @@ class inference:
                    self.initial_values,
                    grad=self.model_grad,
                    name=tuple(self.list_parameters))
-            
+
         m.errordef = Minuit.LEAST_SQUARES
         m.strategy = fit_strategy
 
         for param in freeze_params:
             m.fixed[param] = True
 
-        # Profile fit: subtract_min=True returns \Delta NLL
-        scan_points, NLL_value, _ = m.mnprofile(parameter_name, 
-                                                bound=bound_range, 
-                                                subtract_min=True,
-                                                size = size)
+        scan_kwargs = dict(subtract_min=False)
+        if grid is not None:
+            scan_kwargs["grid"] = grid
+        else:
+            scan_kwargs["bound"] = bound_range
+            scan_kwargs["size"] = size
+        scan_points, NLL_value_raw, _ = m.mnprofile(parameter_name, **scan_kwargs)
 
-        # Optionally plot a stat-only NLL curve 
-        if doStatOnly: 
+        NLL_value = self._to_test_statistic(scan_points, NLL_value_raw, focus_function)
+
+        if nullHypothesis is not None:
+            idx = int(np.argmin(np.abs(np.asarray(scan_points) - nullHypothesis)))
+            scan_points_out, NLL_value_out = scan_points[idx], NLL_value[idx]
+        else:
+            scan_points_out, NLL_value_out = scan_points, NLL_value
+
+        # Optionally plot a stat-only NLL curve
+        if doStatOnly:
             if self.pulls_global_fit is None:
                 raise RuntimeError(
                     "perform_fit() must be called before doStatOnly=True, "
@@ -318,7 +405,7 @@ class inference:
                                 self.pulls_global_fit,
                                 grad=self.model_grad,
                                 name=tuple(self.list_parameters))
-        
+
             m_StatOnly.errordef = Minuit.LEAST_SQUARES
             m_StatOnly.strategy = fit_strategy
 
@@ -329,14 +416,28 @@ class inference:
             # Additionally fix nuisance parameters (constrained NPs)
             for param in self.list_parameters[self.num_unconstrained_params:]:
                 m_StatOnly.fixed[param] = True
-            
-            scan_points_StatOnly, NLL_value_StatOnly, _ = m_StatOnly.mnprofile(parameter_name, 
-                                                                               bound=bound_range, 
-                                                                               subtract_min=True,
-                                                                                size = size)
-            
-            return scan_points, NLL_value, scan_points_StatOnly, NLL_value_StatOnly
+
+            scan_kwargs_StatOnly = dict(subtract_min=False)
+            if grid is not None:
+                scan_kwargs_StatOnly["grid"] = grid
+            else:
+                scan_kwargs_StatOnly["bound"] = bound_range
+                scan_kwargs_StatOnly["size"] = size
+            scan_points_StatOnly, NLL_value_StatOnly_raw, _ = m_StatOnly.mnprofile(
+                parameter_name, **scan_kwargs_StatOnly)
+
+            NLL_value_StatOnly = self._to_test_statistic(
+                scan_points_StatOnly, NLL_value_StatOnly_raw, focus_function)
+
+            if nullHypothesis is not None:
+                idx = int(np.argmin(np.abs(np.asarray(scan_points_StatOnly) - nullHypothesis)))
+                scan_points_StatOnly_out = scan_points_StatOnly[idx]
+                NLL_value_StatOnly_out = NLL_value_StatOnly[idx]
+            else:
+                scan_points_StatOnly_out, NLL_value_StatOnly_out = scan_points_StatOnly, NLL_value_StatOnly
+
+            return scan_points_out, NLL_value_out, scan_points_StatOnly_out, NLL_value_StatOnly_out
 
         else:
-            return scan_points, NLL_value
+            return scan_points_out, NLL_value_out
     

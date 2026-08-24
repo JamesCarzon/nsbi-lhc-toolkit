@@ -145,7 +145,7 @@ def main():
             batch_size=config_train["batch_size"],
             epochs=config_train["epochs"], 
             learning_rate=config_train["learning_rate"],
-            num_workers=4
+            num_workers=config_train.get("num_workers", 0)
         )
         logger.info(f"Training complete. Model saved to {model_path}")
     else:

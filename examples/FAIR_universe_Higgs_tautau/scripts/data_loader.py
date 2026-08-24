@@ -1,9 +1,12 @@
+import io
 import os
 import argparse
 import logging
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import uproot
+from HiggsML import datasets as _hml_datasets
 from HiggsML.datasets import download_dataset
 from HiggsML.systematics import systematics
 
@@ -11,6 +14,68 @@ import yaml
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
+
+
+def _fast_load_data(self, selected_indices):
+    """
+    Drop-in replacement for HiggsML.datasets.Data.__load_data.
+
+    The stock implementation reads each row group with .to_pandas() (which
+    materializes the *entire* group, even when only a few rows are wanted)
+    and repeatedly pd.concat()s the accumulator, which is O(n^2) in the
+    number of row groups and fragments the heap (many small numpy arrays
+    scattered across the pandas concats), so much so that the final concat
+    can fail to find a single contiguous block even with plenty of total
+    free memory. This version, per row group:
+      - reads with use_threads=True so PyArrow decodes/decompresses using
+        all available cores instead of one;
+      - uses Arrow's vectorized `take` to select only the needed rows
+        *before* converting to pandas, so we're not paying pandas
+        conversion cost on rows we're about to discard;
+      - stays in Arrow (pa.concat_tables) across row groups and only
+        converts to pandas once at the very end, avoiding the repeated
+        small numpy allocations that fragment the heap.
+    """
+    selected_indices = np.asarray(selected_indices)
+    current_row = 0
+    chunks = []
+
+    for row_group_index in range(self.parquet_file.num_row_groups):
+        row_group_table = self.parquet_file.read_row_group(row_group_index, use_threads=True)
+        row_group_size = row_group_table.num_rows
+
+        within_group_indices = selected_indices[
+            (selected_indices >= current_row) & (selected_indices < current_row + row_group_size)
+        ] - current_row
+
+        if len(within_group_indices) > 0:
+            chunks.append(row_group_table.take(pa.array(within_group_indices)))
+
+        current_row += row_group_size
+
+    if chunks:
+        sampled_df = pa.concat_tables(chunks).to_pandas(use_threads=True)
+    else:
+        sampled_df = pd.DataFrame()
+
+    buffer = io.StringIO()
+    sampled_df.info(buf=buffer, memory_usage="deep", verbose=False)
+    logger.debug("\n" + buffer.getvalue())
+    logger.info("Data loaded successfully")
+
+    if "sum_weights" in self.metadata:
+        sum_weights = self.metadata["sum_weights"]
+        if sum_weights > 0:
+            sampled_df["weights"] = (sum_weights * sampled_df["weights"]) / sum(sampled_df["weights"])
+        else:
+            logger.warning("Sum of weights is zero. No balancing applied.")
+
+    return sampled_df
+
+
+# Monkeypatch: HiggsML.datasets.Data's private __load_data is name-mangled to
+# _Data__load_data outside the class body.
+_hml_datasets.Data._Data__load_data = _fast_load_data
 
 def load_config(path: str) -> dict:
     with open(path, "r") as f:
@@ -48,7 +113,7 @@ def process_data(df: pd.DataFrame, list_of_processes: list, seed: int) -> pd.Dat
     processes_to_exclude = list(set(all_labels) - set(list_of_processes))
     logger.info(f"Excluding processes: {processes_to_exclude}")
 
-    df_filtered = df[~np.isin(df["detailed_labels"], processes_to_exclude)].copy()
+    df_filtered = df[~np.isin(df["detailed_labels"], processes_to_exclude)]
 
     counts = df_filtered["detailed_labels"].value_counts()
     logger.info(f"Counts before balancing:\n{counts}")

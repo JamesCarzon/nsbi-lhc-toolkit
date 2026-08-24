@@ -210,3 +210,10 @@ data/
 docs/_build/
 
 .snakemake
+
+# Ignore generated data
+*.png
+*.ckpt
+*.csv
+*.sh
+data

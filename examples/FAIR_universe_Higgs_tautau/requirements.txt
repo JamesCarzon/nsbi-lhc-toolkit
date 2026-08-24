@@ -1,0 +1,31 @@
+# Requirements for running the FAIR Universe Higgs->tautau nsbi pipeline
+# (run_pipeline.sh) in the 'hep' conda env (/home/export/jcarzon/anaconda3/envs/hep,
+# Python 3.9).
+
+# --- Conda-installed (pre-existing in hep env) ---
+numpy==1.26.4
+pandas==2.2.3
+scipy==1.12.0
+scikit-learn==1.6.1
+matplotlib==3.9.4
+joblib==1.4.2
+torch==2.6.0+cu124
+
+# --- Pip-installed for the pipeline ---
+HiggsML==0.1.3
+uproot==5.6.9
+PyYAML==6.0.3
+mplhep==1.1.3
+pyarrow==21.0.0
+awkward==2.8.12
+pytorch-lightning==2.6.0
+jax==0.4.30
+jaxlib==0.4.30
+onnx==1.19.1
+onnxruntime==1.19.2
+iminuit==2.32.0
+
+# --- Editable install of the toolkit itself ---
+# Install from the nsbi-lhc-toolkit repo root with:
+#   pip install --no-deps -e .
+-e git+ssh://git@github.com/iris-hep/nsbi-lhc-toolkit.git@fc09848fc6540fd32310faebbe9db6eea7ecd17b#egg=nsbi_common_utils&subdirectory=../../../submodule/nsbi-lhc-toolkit

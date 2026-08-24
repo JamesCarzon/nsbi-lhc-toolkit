@@ -123,10 +123,16 @@ def main():
 
         for ensemble_index in range(ensemble_members):
 
-            path_to_trained_models                  = os.path.join(trained_models_path, f'output_model_params_{process_type}{ensemble_index}/')
+            # Match density_ratio_trainer's filename convention: when a single
+            # model is trained (no --ensemble_index passed at training time),
+            # files are saved *without* an index suffix. Only use the numeric
+            # suffix when evaluating a real multi-job ensemble.
+            ensemble_index_label = '' if ensemble_members == 1 else str(ensemble_index)
 
-            path_to_saved_scaler        = f"{path_to_trained_models}model_scaler{ensemble_index}.bin"
-            path_to_saved_model         = f"{path_to_trained_models}model{ensemble_index}.onnx"
+            path_to_trained_models                  = os.path.join(trained_models_path, f'output_model_params_{process_type}{ensemble_index_label}/')
+
+            path_to_saved_scaler        = f"{path_to_trained_models}model_scaler{ensemble_index_label}.bin"
+            path_to_saved_model         = f"{path_to_trained_models}model{ensemble_index_label}.onnx"
 
             model_file = Path(path_to_saved_model)
             if not model_file.is_file():
@@ -136,9 +142,13 @@ def main():
 
             scaler, model_NN                = nsbi_common_utils.training.load_trained_model(path_to_saved_model, path_to_saved_scaler)
             score_pred[ensemble_index]      = nsbi_common_utils.training.predict_with_model(dataset_Asimov_SR[features], scaler, model_NN)
-            ratio_pred[ensemble_index]      = nsbi_common_utils.training.convert_score_to_ratio(score_pred[ensemble_index])    
+            ratio_pred[ensemble_index]      = nsbi_common_utils.training.convert_score_to_ratio(score_pred[ensemble_index])
             if process_type == "htautau": print(score_pred[ensemble_index])
             loaded_indices.append(ensemble_index)
+
+        if not loaded_indices:
+            logger.error(f"No ensemble members loaded for process {process_type}, skipping (no ratio file written)")
+            continue
 
         if aggregation_type == 'median_ratio':
             ratio_ensemble = np.median(ratio_pred[loaded_indices], axis=0)
@@ -200,11 +210,18 @@ def main():
 
                 for ensemble_index in range(syst_ensemble_members):
 
-                    output_name = f'{output_name_base}{ensemble_index}'
+                    # Match density_ratio_trainer's filename convention: when a
+                    # single model is trained (no --ensemble_index passed at
+                    # training time), files are saved *without* an index
+                    # suffix. Only use the numeric suffix when evaluating a
+                    # real multi-job ensemble.
+                    ensemble_index_label = '' if syst_ensemble_members == 1 else str(ensemble_index)
+
+                    output_name = f'{output_name_base}{ensemble_index_label}'
                     path_to_trained_models = os.path.join(trained_models_path, f'output_model_params_{output_name}/')
 
-                    path_to_saved_scaler = f"{path_to_trained_models}model_scaler{ensemble_index}.bin"
-                    path_to_saved_model  = f"{path_to_trained_models}model{ensemble_index}.onnx"
+                    path_to_saved_scaler = f"{path_to_trained_models}model_scaler{ensemble_index_label}.bin"
+                    path_to_saved_model  = f"{path_to_trained_models}model{ensemble_index_label}.onnx"
 
                     model_file = Path(path_to_saved_model)
                     if not model_file.is_file():
@@ -216,7 +233,7 @@ def main():
 
                     calibration_model = None
                     if calibration_flag:
-                        path_to_calibrator_model = f"{path_to_trained_models}model_calibrated_hist{ensemble_index}.obj"
+                        path_to_calibrator_model = f"{path_to_trained_models}model_calibrated_hist{ensemble_index_label}.obj"
                         if not os.path.exists(path_to_calibrator_model):
                             logger.warning(f"No calibration model found with name {path_to_calibrator_model}")
                         else:

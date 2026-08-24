@@ -78,7 +78,8 @@ preselection_network:
     batch_size: 4096
     epochs: 50
     learning_rate: 0.00001
-    
+    num_workers: 0
+
     labels:
       htautau: 0
       ttbar: 1
@@ -107,8 +108,8 @@ neural_likelihood_ratio_estimation:
   delete_existing_models: false
   force_train: false
 
-  basis_processes_to_train: ["ttbar", "ztautau", "htautau"] 
-  num_ensemble_members_evaluation: 50 
+  basis_processes_to_train: ["ttbar", "ztautau", "htautau"]
+  num_ensemble_members_evaluation: 1  # run_pipeline.sh trains a single model per process (no --ensemble_index)
   num_ensemble_members_training: 50
 
   # Some default hyper-parameters -- Quality tested for SBI
@@ -161,7 +162,7 @@ systematic_uncertainty:
   force_train: true
 
   num_ensemble_members_training: 40
-  num_ensemble_members_evaluation: 40
+  num_ensemble_members_evaluation: 1  # run_pipeline.sh trains a single model per process/systematic (no --ensemble_index)
   ensemble_aggregation_type: "median_score"
 
   training_settings:
@@ -203,4 +204,33 @@ parameter_fitting:
     parameter: "mu_htautau"
     range: [0.0, 3.0]
     steps: 50
+
+
+# Toy-study (pseudo-experiment) settings: throws toys at a grid of true
+# (mu_htautau, TES) points, fits both the histogram and NSBI models to
+# each, and compares fitted-parameter distributions + fit speed.
+toy_study:
+  histogram_fit_config: "./config_fit_histogram.yml"
+  nsbi_fit_config: "./config_fit_nsbi.yml"
+  measurement: "higgs_tautau_signal_strength"
+  seed: 42
+  n_toys: 100
+  fit_strategy: 2
+  freeze_params: []
+  grid:
+    mu_htautau: [0.0, 0.5, 1.0, 1.5, 2.0]
+    TES: [-0.1, 0.0, 0.1]
+  test_statistics:
+    scan_parameter: "mu_htautau"
+    scan_range: [0.0, 3.0]
+    scan_size: 41
+    focus:
+      a: 0.0
+      b: 3.0
+      df: 15.0
+      mu: 1.0
+      sigma: 1.0
+  output:
+    plots_dir: "./output/plots/toy_study"
+    results_path: "./output/toy_study/toy_fit_results.csv"
 

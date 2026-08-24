@@ -117,7 +117,177 @@ class sbi_parametric_model:
             Starting values aligned with ``list_parameters``.
         """
         return self.list_parameters, self.initial_parameter_values
-        
+
+    def set_observed_data(self,
+                           expected_hist: Optional[jnp.ndarray] = None,
+                           expected_rate_unbinned: Optional[jnp.ndarray] = None,
+                           weight_arrays_unbinned: Optional[jnp.ndarray] = None):
+        """
+        Swap in new observed data (e.g. a different pseudo-experiment / MC
+        measurement) without rebuilding the workspace, re-parsing modifiers,
+        or re-JIT-compiling the NLL.
+
+        Only the data-dependent entries of the pytree passed to the
+        pre-compiled :meth:`model` / :meth:`model_grad` are refreshed; the
+        compiled functions themselves are reused as-is. Since ``_model_data``
+        is already a *dynamic* (traced) argument to the JIT-compiled NLL,
+        JAX will not retrace or recompile as long as every array here keeps
+        the same shape and dtype as what was originally compiled — swapping
+        in same-shaped arrays for a new toy is effectively free compared to
+        constructing a new :class:`sbi_parametric_model` from scratch.
+
+        Parameters
+        ----------
+        expected_hist : jnp.ndarray, optional
+            New binned "observed" yields, same shape as the current
+            ``self.expected_hist``. Leave as ``None`` to keep unchanged.
+        expected_rate_unbinned : jnp.ndarray, optional
+            New unbinned total observed rate, same shape as the current
+            ``self.expected_rate_unbinned``. Leave as ``None`` to keep
+            unchanged.
+        weight_arrays_unbinned : array-like, optional
+            New per-event weights for the unbinned channels (e.g. a new
+            toy's event weights), same shape as the current
+            ``self.weight_arrays_unbinned``. Leave as ``None`` to keep
+            unchanged.
+
+        Raises
+        ------
+        ValueError
+            If a supplied array's shape differs from the array it would
+            replace — a shape change would trigger JAX recompilation,
+            defeating the purpose of this method. Build a new
+            :class:`sbi_parametric_model` instead in that case.
+        """
+        if expected_hist is not None:
+            expected_hist = jnp.asarray(expected_hist)
+            if expected_hist.shape != self.expected_hist.shape:
+                raise ValueError(
+                    f"expected_hist shape {expected_hist.shape} does not match "
+                    f"existing shape {self.expected_hist.shape}."
+                )
+            self.expected_hist = expected_hist
+
+        if expected_rate_unbinned is not None:
+            expected_rate_unbinned = jnp.asarray(expected_rate_unbinned)
+            if expected_rate_unbinned.shape != self.expected_rate_unbinned.shape:
+                raise ValueError(
+                    f"expected_rate_unbinned shape {expected_rate_unbinned.shape} "
+                    f"does not match existing shape {self.expected_rate_unbinned.shape}."
+                )
+            self.expected_rate_unbinned = expected_rate_unbinned
+
+        if weight_arrays_unbinned is not None:
+            weight_arrays_unbinned = jnp.asarray(weight_arrays_unbinned)
+            if weight_arrays_unbinned.shape != self.weight_arrays_unbinned.shape:
+                raise ValueError(
+                    f"weight_arrays_unbinned shape {weight_arrays_unbinned.shape} "
+                    f"does not match existing shape {self.weight_arrays_unbinned.shape}."
+                )
+            self.weight_arrays_unbinned = weight_arrays_unbinned
+
+        # Cheap: re-stacks the (already-updated) instance attributes into
+        # the pytree dict consumed by the pre-compiled NLL — no disk I/O,
+        # no workspace re-parsing, no re-JIT.
+        self._build_stacked_data()
+
+    def _get_unbinned_channel_boundaries(self):
+        """
+        Lazily compute and cache the (start, end) index ranges of each unbinned
+        channel inside the flat, concatenated ``self.weight_arrays_unbinned``
+        pool, in the same order used by :meth:`_get_asimov_weights_array`.
+        """
+        if not hasattr(self, "_unbinned_channel_boundaries"):
+            boundaries = []
+            start = 0
+            for channel in self.channels_unbinned:
+                channel_index = self._index_of_region(channel)
+                weights_path  = self.workspace["channels"][channel_index]["weights"]
+                n_events      = np.load(weights_path, mmap_mode="r").shape[0]
+                boundaries.append((start, start + n_events))
+                start += n_events
+            self._unbinned_channel_boundaries = boundaries
+        return self._unbinned_channel_boundaries
+
+    def throw_toy(self,
+                   param_vec: Union[np.ndarray, jnp.ndarray, list],
+                   rng: np.random.Generator) -> Dict[str, jnp.ndarray]:
+        """
+        Generate one pseudo-experiment ("toy") realization of the observed data
+        at a given true parameter point.
+
+        Draws independent Poisson fluctuations of the binned expected yields,
+        and, for the unbinned channel(s), draws a Poisson total count and
+        performs a weighted bootstrap resample (with replacement, sampling
+        probability proportional to the *nominal* per-event weight) over the
+        fixed event pool. The event pool itself (features / density ratios in
+        ``self.ratios_array_dict``) is never modified — only the multiplicity
+        ("weight") assigned to each pool event changes, since those events
+        cannot be added or removed after model construction.
+
+        Pure / side-effect-free: returns a dict ready to be passed as
+        ``**kwargs`` to :meth:`set_observed_data`; does not call it itself.
+
+        Parameters
+        ----------
+        param_vec : array-like, shape (n_params,)
+            The TRUE parameter point at which to throw the toy, ordered as in
+            ``self.list_parameters``. Only entries that differ from
+            ``self.initial_parameter_values`` need to be overridden.
+        rng : numpy.random.Generator
+            Seeded generator used for both the Poisson draws and the
+            multinomial bootstrap. Pass a distinct ``rng`` per toy.
+
+        Returns
+        -------
+        dict
+            Keys ``"expected_hist"``, ``"expected_rate_unbinned"``,
+            ``"weight_arrays_unbinned"``, shape/dtype-matched to the current
+            model attributes — safe to pass straight into
+            ``set_observed_data(**result)``.
+
+        Notes
+        -----
+        The unbinned bootstrap sampling probabilities are fixed at the nominal
+        per-event pool composition, not re-derived from ``param_vec`` — only
+        the total rate and binned yields are evaluated at the true point. This
+        is an approximation appropriate for modest deviations from nominal
+        (the fixed pool of events / density ratios cannot itself be resampled
+        from a shifted density).
+        """
+        param_vec = jnp.asarray(param_vec)
+
+        mu_binned = np.asarray(self._get_expected_hist(param_vec))
+        toy_hist  = rng.poisson(mu_binned).astype(np.asarray(self.expected_hist).dtype)
+
+        mu_rate_per_channel = np.asarray(self._get_expected_rate_unbinned(param_vec))
+        boundaries          = self._get_unbinned_channel_boundaries()
+        original_weights    = np.asarray(self.weight_arrays_unbinned)
+
+        toy_weights = np.zeros_like(original_weights)
+        toy_rate    = np.zeros_like(mu_rate_per_channel)
+
+        for c, (start, end) in enumerate(boundaries):
+            n_toy = int(rng.poisson(mu_rate_per_channel[c]))
+            toy_rate[c] = n_toy
+
+            w_channel = original_weights[start:end]
+            w_sum     = w_channel.sum()
+            if n_toy == 0 or w_sum <= 0:
+                continue
+
+            p = w_channel / w_sum
+            p[-1] = max(0.0, 1.0 - p[:-1].sum())  # guard float drift for multinomial
+
+            counts = rng.multinomial(n_toy, p)
+            toy_weights[start:end] = counts.astype(original_weights.dtype)
+
+        return {
+            "expected_hist":          jnp.asarray(toy_hist),
+            "expected_rate_unbinned": jnp.asarray(toy_rate, dtype=self.expected_rate_unbinned.dtype),
+            "weight_arrays_unbinned": jnp.asarray(toy_weights),
+        }
+
     def _get_expected_hist(self, param_vec):
         """
         Optimized function for NLL computations
