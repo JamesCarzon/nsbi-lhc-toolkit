@@ -48,6 +48,11 @@ def parse_args():
              "Use 'hist' alone to skip the NSBI model (e.g. while its fit stability "
              "is under investigation).",
     )
+    parser.add_argument(
+        "--skip_scans", action="store_true",
+        help="Skip the LRS/FTS profile scans (and their example/timing plots); "
+             "only run perform_fit() and produce fitted-parameter distribution plots.",
+    )
     return parser.parse_args()
 
 
@@ -102,7 +107,6 @@ def save_nll_plot(scan_data, output_dir, output_name, parameter_label, scan_rang
     plt.xlabel(parameter_label, fontsize=20)
     plt.ylabel(r"$-2\Delta \ln L$", fontsize=20)
     plt.legend(fontsize=14, frameon=False)
-    plt.ylim(0, 8)
     plt.xlim(*scan_range)
 
     plt.axhline(1, color='gray', linestyle=':', alpha=0.5)
@@ -117,47 +121,46 @@ def save_nll_plot(scan_data, output_dir, output_name, parameter_label, scan_rang
     return output_path
 
 
-def plot_toy_distributions(results_path, mu_grid, tes_grid, plots_dir, model_type):
+def plot_toy_distributions(results_path, grid_points, plots_dir, model_type):
     """Per grid point, histogram the fitted mu_htautau and fitted TES values for
     one model_type ('hist' or 'nsbi'), with the true value marked."""
     os.makedirs(plots_dir, exist_ok=True)
     df = pd.read_csv(results_path)
     df = df[df["model_type"] == model_type]
 
-    for mu_true in mu_grid:
-        for tes_true in tes_grid:
-            sel = df[np.isclose(df["mu_true"], mu_true) & np.isclose(df["tes_true"], tes_true)]
-            if sel.empty:
-                logger.warning(f"No {model_type} toy results for mu_true={mu_true}, tes_true={tes_true}")
-                continue
+    for mu_true, tes_true in grid_points:
+        sel = df[np.isclose(df["mu_true"], mu_true) & np.isclose(df["tes_true"], tes_true)]
+        if sel.empty:
+            logger.warning(f"No {model_type} toy results for mu_true={mu_true}, tes_true={tes_true}")
+            continue
 
-            fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+        fig, axes = plt.subplots(1, 2, figsize=(14, 6))
 
-            axes[0].hist(sel["fitted_mu_htautau"], bins=30, color="steelblue", edgecolor="black", alpha=0.8)
-            axes[0].axvline(mu_true, color="red", linestyle="--", linewidth=2, label=f"true = {mu_true}")
-            axes[0].set_xlabel(r"Fitted $\mu_{h\tau\tau}$", fontsize=16)
-            axes[0].set_ylabel("Toys", fontsize=16)
-            axes[0].legend(fontsize=12, frameon=False)
+        axes[0].hist(sel["fitted_mu_htautau"], bins=30, color="steelblue", edgecolor="black", alpha=0.8)
+        axes[0].axvline(mu_true, color="red", linestyle="--", linewidth=2, label=f"true = {mu_true}")
+        axes[0].set_xlabel(r"Fitted $\mu_{h\tau\tau}$", fontsize=16)
+        axes[0].set_ylabel("Toys", fontsize=16)
+        axes[0].legend(fontsize=12, frameon=False)
 
-            axes[1].hist(sel["fitted_TES"], bins=30, color="darkorange", edgecolor="black", alpha=0.8)
-            axes[1].axvline(tes_true, color="red", linestyle="--", linewidth=2, label=f"true = {tes_true}")
-            axes[1].set_xlabel("Fitted TES", fontsize=16)
-            axes[1].set_ylabel("Toys", fontsize=16)
-            axes[1].legend(fontsize=12, frameon=False)
+        axes[1].hist(sel["fitted_TES"], bins=30, color="darkorange", edgecolor="black", alpha=0.8)
+        axes[1].axvline(tes_true, color="red", linestyle="--", linewidth=2, label=f"true = {tes_true}")
+        axes[1].set_xlabel("Fitted TES", fontsize=16)
+        axes[1].set_ylabel("Toys", fontsize=16)
+        axes[1].legend(fontsize=12, frameon=False)
 
-            hep.atlas.label(data=False, label="Internal", loc=0, ax=axes[0])
+        hep.atlas.label(data=False, label="Internal", loc=0, ax=axes[0])
 
-            fig.suptitle(
-                f"{model_type.upper()} toy study: true "
-                rf"$\mu_{{h\tau\tau}}$={mu_true}, true TES={tes_true} (N={len(sel)})",
-                fontsize=14,
-            )
-            fig.tight_layout()
+        fig.suptitle(
+            f"{model_type.upper()} toy study: true "
+            rf"$\mu_{{h\tau\tau}}$={mu_true}, true TES={tes_true} (N={len(sel)})",
+            fontsize=14,
+        )
+        fig.tight_layout()
 
-            out_path = os.path.join(plots_dir, f"toy_dist_{model_type}_mu{mu_true}_tes{tes_true}.png")
-            fig.savefig(out_path, dpi=300, bbox_inches="tight")
-            plt.close(fig)
-            logger.info(f"Saved plot: {out_path}")
+        out_path = os.path.join(plots_dir, f"toy_dist_{model_type}_mu{mu_true}_tes{tes_true}.png")
+        fig.savefig(out_path, dpi=300, bbox_inches="tight")
+        plt.close(fig)
+        logger.info(f"Saved plot: {out_path}")
 
 
 def plot_fit_time_comparison(results_path, plots_dir):
@@ -281,8 +284,11 @@ def main():
     n_toys        = args.n_toys if args.n_toys is not None else config_workflow["n_toys"]
     fit_strategy  = config_workflow.get("fit_strategy", 2)
     freeze_params = config_workflow.get("freeze_params", [])
-    mu_grid       = config_workflow["grid"]["mu_htautau"]
-    tes_grid      = config_workflow["grid"]["TES"]
+    grid_cfg      = config_workflow["grid"]
+    if "points" in grid_cfg:
+        grid_points = [tuple(p) for p in grid_cfg["points"]]
+    else:
+        grid_points = [(mu, tes) for mu in grid_cfg["mu_htautau"] for tes in grid_cfg["TES"]]
     plots_dir     = config_workflow["output"]["plots_dir"]
     results_path  = config_workflow["output"]["results_path"]
     measurement   = config_workflow["measurement"]
@@ -304,7 +310,6 @@ def main():
     }
     models = {mt: model_builders[mt]() for mt in requested_models}
 
-    grid_points = [(mu, tes) for mu in mu_grid for tes in tes_grid]
     n_total     = len(grid_points) * n_toys
     child_seeds = np.random.SeedSequence(seed).spawn(n_total)
 
@@ -343,31 +348,33 @@ def main():
                 m["inference"].perform_fit(fit_strategy=fit_strategy, freeze_params=freeze_params)
                 fit_time = time.perf_counter() - t0
 
-                t0 = time.perf_counter()
-                lrs_points, lrs_nll = m["inference"].perform_profile_scan(
-                    parameter_name=scan_param, grid=scan_grid, fit_strategy=fit_strategy,
-                    freeze_params=freeze_params, focus_function=None)
-                lrs_time = time.perf_counter() - t0
+                lrs_time = fts_time = np.nan
+                if not args.skip_scans:
+                    t0 = time.perf_counter()
+                    lrs_points, lrs_nll = m["inference"].perform_profile_scan(
+                        parameter_name=scan_param, grid=scan_grid, fit_strategy=fit_strategy,
+                        freeze_params=freeze_params, focus_function=None)
+                    lrs_time = time.perf_counter() - t0
 
-                t0 = time.perf_counter()
-                fts_points, fts_nll = m["inference"].perform_profile_scan(
-                    parameter_name=scan_param, grid=scan_grid, fit_strategy=fit_strategy,
-                    freeze_params=freeze_params, focus_function=focus_function)
-                fts_time = time.perf_counter() - t0
+                    t0 = time.perf_counter()
+                    fts_points, fts_nll = m["inference"].perform_profile_scan(
+                        parameter_name=scan_param, grid=scan_grid, fit_strategy=fit_strategy,
+                        freeze_params=freeze_params, focus_function=focus_function)
+                    fts_time = time.perf_counter() - t0
 
-                # Save one example LRS-vs-FTS scan comparison per grid point
-                # (the first toy drawn there), across whichever models are running.
-                if toy_index == 0:
-                    scan_data = [
-                        {'points': lrs_points, 'nll': lrs_nll, 'label': "LRS", 'style': "-", 'color': "black"},
-                        {'points': fts_points, 'nll': fts_nll, 'label': "FTS", 'style': "--", 'color': "crimson"},
-                    ]
-                    save_nll_plot(
-                        scan_data, plots_dir,
-                        f"nll_scan_example_{model_type}_mu{mu_true}_tes{tes_true}.png",
-                        parameter_label=r'$\mu_{h\tau\tau}$' if scan_param == "mu_htautau" else scan_param,
-                        scan_range=scan_range,
-                    )
+                    # Save one example LRS-vs-FTS scan comparison per grid point
+                    # (the first toy drawn there), across whichever models are running.
+                    if toy_index == 0:
+                        scan_data = [
+                            {'points': lrs_points, 'nll': lrs_nll, 'label': "LRS", 'style': "-", 'color': "black"},
+                            {'points': fts_points, 'nll': fts_nll, 'label': "FTS", 'style': "--", 'color': "crimson"},
+                        ]
+                        save_nll_plot(
+                            scan_data, plots_dir,
+                            f"nll_scan_example_{model_type}_mu{mu_true}_tes{tes_true}.png",
+                            parameter_label=r'$\mu_{h\tau\tau}$' if scan_param == "mu_htautau" else scan_param,
+                            scan_range=scan_range,
+                        )
 
                 fitted = m["inference"].pulls_global_fit
                 if fitted is None or np.any(np.isnan(fitted)):
@@ -393,9 +400,10 @@ def main():
 
     logger.info("All fits complete. Generating plots.")
     for model_type in models:
-        plot_toy_distributions(results_path, mu_grid, tes_grid, plots_dir, model_type)
-    plot_fit_time_comparison(results_path, plots_dir)
-    plot_scan_time_comparison(results_path, plots_dir)
+        plot_toy_distributions(results_path, grid_points, plots_dir, model_type)
+    if not args.skip_scans:
+        plot_fit_time_comparison(results_path, plots_dir)
+        plot_scan_time_comparison(results_path, plots_dir)
 
     logger.info("Toy study workflow completed successfully.")
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 import os
+import warnings
 os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
 os.environ["XLA_PYTHON_CLIENT_ALLOCATOR"] = "platform"
 import jax
@@ -193,6 +194,7 @@ class inference:
         self.num_unconstrained_params       = num_unconstrained_params
         self.model_grad                     = model_grad
         self.pulls_global_fit               = None
+        self.last_minuit                    = None
 
     def perform_fit(self, 
                     fit_strategy=2, 
@@ -236,6 +238,10 @@ class inference:
 
         # Store best-fit values in parameter order
         self.pulls_global_fit = np.array(m.values)
+
+        # Keep the fitted Minuit object itself available (e.g. for
+        # m.mncontour(...) 2D confidence regions), not just its values.
+        self.last_minuit = m
 
         # Displays results of the global fit
         print(f'fit: \n {mg}')
@@ -294,6 +300,75 @@ class inference:
             )
         return NLL_value_raw - denom_NLL_scale
 
+    def _scan_with_rmle(self, parameter_name, scan_points, seed_values, fit_strategy, freeze_params_all):
+        """
+        Run one MIGRAD fit per value in ``scan_points``: fix ``parameter_name``
+        to that value (plus everything in ``freeze_params_all``), float
+        everything else, starting from ``seed_values``.
+
+        This is exactly what :meth:`~iminuit.Minuit.mnprofile` does
+        internally at each grid point -- reimplemented manually (instead of
+        calling ``mnprofile``) so the argmin parameter vector (the
+        restricted MLE) at each point can also be captured, not just the
+        resulting NLL. Avoids a second, redundant pass of fits when both the
+        profiled NLL and the restricted MLE are needed (see
+        :meth:`perform_profile_scan`'s ``return_rmle``).
+
+        Note: unlike ``mnprofile``, this does not retry non-converged points
+        with ``iterate``/``use_simplex`` heuristics -- a single ``migrad()``
+        call per point.
+
+        Parameters
+        ----------
+        parameter_name : str
+            Parameter to fix at each ``scan_points`` value.
+        scan_points : array-like
+            Values to fix ``parameter_name`` at.
+        seed_values : array-like, shape (n_params,)
+            Starting parameter vector for every fit in the loop (only the
+            ``parameter_name`` entry is overridden per point).
+        fit_strategy : int
+            Minuit strategy for every fit.
+        freeze_params_all : list[str]
+            Additional parameter names to fix (on top of ``parameter_name``)
+            for every fit.
+
+        Returns
+        -------
+        NLL_raw : np.ndarray, shape (len(scan_points),)
+            Profiled NLL at each scan point (not minimum-subtracted).
+        restricted_mle : dict[str, np.ndarray]
+            ``{parameter_name: array_aligned_with_scan_points}`` -- the
+            fitted value of every parameter (including the fixed one,
+            trivially) at each scan point.
+        """
+        idx = self.list_parameters.index(parameter_name)
+        n = len(scan_points)
+        NLL_raw = np.empty(n)
+        restricted_mle = {name: np.empty(n) for name in self.list_parameters}
+
+        for i, val in enumerate(scan_points):
+            init = np.array(seed_values, dtype=float, copy=True)
+            init[idx] = val
+
+            m_i = Minuit(self.model_nll, init, grad=self.model_grad,
+                         name=tuple(self.list_parameters))
+            m_i.errordef = Minuit.LEAST_SQUARES
+            m_i.strategy = fit_strategy
+            m_i.fixed[parameter_name] = True
+            for p in freeze_params_all:
+                m_i.fixed[p] = True
+            m_i.migrad()
+
+            if not m_i.valid:
+                warnings.warn(f"Restricted fit did not converge at {parameter_name}={val}")
+
+            NLL_raw[i] = m_i.fval
+            for name, v in zip(self.list_parameters, m_i.values):
+                restricted_mle[name][i] = v
+
+        return NLL_raw, restricted_mle
+
     def perform_profile_scan(self,
                       parameter_name: str = '',
                       bound_range: tuple[float] = (0.0, 3.0),
@@ -304,6 +379,7 @@ class inference:
                       isConstrainedNP: bool = False,
                       focus_function: 'rv_continuous_frozen | None' = None,
                       nullHypothesis: 'float | None' = None,
+                      return_rmle: bool = False,
                       size: int = 100) -> tuple[list[float]]:
         """
         Profile the NLL along `parameter_name` and compute a test statistic.
@@ -340,6 +416,12 @@ class inference:
             Riemann-sum denominator needs the whole grid regardless), but
             only the `(scan_point, test_statistic_value)` closest to
             `nullHypothesis` is returned instead of the full arrays.
+        return_rmle : bool
+            If True, also return the restricted MLE (the fitted value of
+            every parameter, profiled at each scan point) alongside the NLL
+            values -- see :meth:`_scan_with_rmle`. Default False preserves
+            the original 2-tuple (or 4-tuple with ``doStatOnly``) return
+            signature exactly.
         size : int
             Number of scan points. Ignored if `grid` is given.
 
@@ -351,12 +433,19 @@ class inference:
         NLL_value : array-like or float
             Test statistic values (LRS or FTS depending on `focus_function`),
             or a single value if `nullHypothesis` is given.
+        restricted_mle : dict[str, array-like or float], optional
+            Returned only when ``return_rmle=True``, immediately after
+            ``NLL_value``. ``{parameter_name: value(s) at each scan point}``
+            (or scalar values if `nullHypothesis` is given).
         scan_points_StatOnly : array-like or float, optional
             Returned only when ``doStatOnly=True``. Scan points for the
             stat-only curve.
         NLL_value_StatOnly : array-like or float, optional
             Returned only when ``doStatOnly=True``. Test statistic values
             for the stat-only curve.
+        restricted_mle_StatOnly : dict[str, array-like or float], optional
+            Returned only when both ``doStatOnly=True`` and
+            ``return_rmle=True``.
 
         Raises
         ------
@@ -365,32 +454,19 @@ class inference:
             called yet.
         """
 
-        m = Minuit(self.model_nll,
-                   self.initial_values,
-                   grad=self.model_grad,
-                   name=tuple(self.list_parameters))
-
-        m.errordef = Minuit.LEAST_SQUARES
-        m.strategy = fit_strategy
-
-        for param in freeze_params:
-            m.fixed[param] = True
-
-        scan_kwargs = dict(subtract_min=False)
-        if grid is not None:
-            scan_kwargs["grid"] = grid
-        else:
-            scan_kwargs["bound"] = bound_range
-            scan_kwargs["size"] = size
-        scan_points, NLL_value_raw, _ = m.mnprofile(parameter_name, **scan_kwargs)
+        scan_points = np.asarray(grid) if grid is not None else np.linspace(bound_range[0], bound_range[1], size)
+        NLL_value_raw, restricted_mle = self._scan_with_rmle(
+            parameter_name, scan_points, self.initial_values, fit_strategy, freeze_params)
 
         NLL_value = self._to_test_statistic(scan_points, NLL_value_raw, focus_function)
 
         if nullHypothesis is not None:
-            idx = int(np.argmin(np.abs(np.asarray(scan_points) - nullHypothesis)))
+            idx = int(np.argmin(np.abs(scan_points - nullHypothesis)))
             scan_points_out, NLL_value_out = scan_points[idx], NLL_value[idx]
+            restricted_mle_out = {name: arr[idx] for name, arr in restricted_mle.items()}
         else:
             scan_points_out, NLL_value_out = scan_points, NLL_value
+            restricted_mle_out = restricted_mle
 
         # Optionally plot a stat-only NLL curve
         if doStatOnly:
@@ -400,44 +476,30 @@ class inference:
                     "so nuisance parameters can be fixed at their global-fit values."
                 )
 
-            # Re-initialize with global fit pulls so that fixed params are at the best-fit point
-            m_StatOnly = Minuit(self.model_nll,
-                                self.pulls_global_fit,
-                                grad=self.model_grad,
-                                name=tuple(self.list_parameters))
-
-            m_StatOnly.errordef = Minuit.LEAST_SQUARES
-            m_StatOnly.strategy = fit_strategy
-
-            # Fix the same globally-frozen params
-            for param in freeze_params:
-                m_StatOnly.fixed[param] = True
-
-            # Additionally fix nuisance parameters (constrained NPs)
-            for param in self.list_parameters[self.num_unconstrained_params:]:
-                m_StatOnly.fixed[param] = True
-
-            scan_kwargs_StatOnly = dict(subtract_min=False)
-            if grid is not None:
-                scan_kwargs_StatOnly["grid"] = grid
-            else:
-                scan_kwargs_StatOnly["bound"] = bound_range
-                scan_kwargs_StatOnly["size"] = size
-            scan_points_StatOnly, NLL_value_StatOnly_raw, _ = m_StatOnly.mnprofile(
-                parameter_name, **scan_kwargs_StatOnly)
+            # Additionally fix nuisance parameters (constrained NPs), and
+            # seed at the global-fit pulls so fixed params sit at the best-fit point
+            freeze_params_StatOnly = list(freeze_params) + list(self.list_parameters[self.num_unconstrained_params:])
+            scan_points_StatOnly = np.asarray(grid) if grid is not None else np.linspace(bound_range[0], bound_range[1], size)
+            NLL_value_StatOnly_raw, restricted_mle_StatOnly = self._scan_with_rmle(
+                parameter_name, scan_points_StatOnly, self.pulls_global_fit, fit_strategy, freeze_params_StatOnly)
 
             NLL_value_StatOnly = self._to_test_statistic(
                 scan_points_StatOnly, NLL_value_StatOnly_raw, focus_function)
 
             if nullHypothesis is not None:
-                idx = int(np.argmin(np.abs(np.asarray(scan_points_StatOnly) - nullHypothesis)))
+                idx = int(np.argmin(np.abs(scan_points_StatOnly - nullHypothesis)))
                 scan_points_StatOnly_out = scan_points_StatOnly[idx]
                 NLL_value_StatOnly_out = NLL_value_StatOnly[idx]
+                restricted_mle_StatOnly_out = {name: arr[idx] for name, arr in restricted_mle_StatOnly.items()}
             else:
                 scan_points_StatOnly_out, NLL_value_StatOnly_out = scan_points_StatOnly, NLL_value_StatOnly
+                restricted_mle_StatOnly_out = restricted_mle_StatOnly
 
-            return scan_points_out, NLL_value_out, scan_points_StatOnly_out, NLL_value_StatOnly_out
+            base = (scan_points_out, NLL_value_out) + ((restricted_mle_out,) if return_rmle else ())
+            stat_only = (scan_points_StatOnly_out, NLL_value_StatOnly_out) + \
+                        ((restricted_mle_StatOnly_out,) if return_rmle else ())
+            return base + stat_only
 
         else:
-            return scan_points_out, NLL_value_out
+            return (scan_points_out, NLL_value_out) + ((restricted_mle_out,) if return_rmle else ())
     

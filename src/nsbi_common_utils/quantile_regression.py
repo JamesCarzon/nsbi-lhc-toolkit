@@ -1,15 +1,41 @@
 from typing import Union, Dict, Any, Sequence
+import os
 import warnings
 
 import numpy as np
-import torch
 from sklearn.model_selection import RandomizedSearchCV
 from sklearn.metrics import make_scorer, mean_pinball_loss
 from catboost import CatBoostRegressor
 
-from lf2i.calibration.torch_utils import QuantileLoss, FeedForwardNN, LearnerRegression
-from lf2i.utils.calibration_diagnostics_inputs import preprocess_train_quantile_regression
-from lf2i.utils.miscellanea import select_n_jobs
+
+def _preprocess_train_quantile_regression(test_statistics, parameters, param_dim):
+    """
+    Validate and reshape training data for a quantile regressor.
+
+    Numpy-only reimplementation of lf2i's
+    ``utils.calibration_diagnostics_inputs.preprocess_train_quantile_regression``
+    (dropped the torch branch since ``train_qr_algorithm`` here only
+    supports numpy-based algorithms, e.g. CatBoost).
+    """
+    test_statistics = np.asarray(test_statistics).reshape(-1)
+    parameters = np.asarray(parameters).reshape(-1, param_dim)
+    finite = np.isfinite(test_statistics) & np.isfinite(parameters).all(axis=1)
+    if not finite.all():
+        warnings.warn(f"Dropping {(~finite).sum()} non-finite row(s) before training.")
+        test_statistics, parameters = test_statistics[finite], parameters[finite]
+    return test_statistics, parameters
+
+
+def _select_n_jobs(n_jobs: int) -> int:
+    """Resolve a joblib-style n_jobs value (negative = "all but |n_jobs|-1 cores").
+    Reimplementation of lf2i's ``utils.miscellanea.select_n_jobs``."""
+    if n_jobs < -1:
+        return max(1, os.cpu_count() + 1 + n_jobs)
+    elif n_jobs == -1:
+        return os.cpu_count()
+    elif n_jobs == 0:
+        raise ValueError('n_jobs must be greater than 0')
+    return n_jobs
 
 
 def multi_quantile_mean_pinball_loss(
@@ -24,8 +50,8 @@ def multi_quantile_mean_pinball_loss(
 
 
 def train_qr_algorithm(
-    test_statistics: Union[np.ndarray, torch.Tensor],
-    parameters: Union[np.ndarray, torch.Tensor],
+    test_statistics: np.ndarray,
+    parameters: np.ndarray,
     algorithm: Union[str, Any],
     alpha: Union[float, Sequence[float]],
     param_dim: int,
@@ -37,13 +63,14 @@ def train_qr_algorithm(
 
     Parameters
     ----------
-    test_statistics : Union[np.ndarray, torch.Tensor]
+    test_statistics : np.ndarray
         The i-th element is the test statistics evaluated on the i-th element of `poi` (i.e., :math:`\theta_i`) and on :math:`x \sim F_{\theta_i}`.
-    parameters : Union[np.ndarray, torch.Tensor]
+    parameters : np.ndarray
         Parameters of interest in the calibration set.
     algorithm : Union[str, Any]
-        Either 'cat-gb' for gradient boosted trees, 'nn' for a feed-forward neural network, or a custom algorithm (Any).
+        Either 'cat-gb' for gradient boosted trees, or a custom algorithm (Any).
         The latter must implement the `fit(X=..., y=...)` method.
+        ('nn' is not supported by this lf2i-free adaptation -- see Raises below.)
     alpha : Union[float, Sequence[float]]
         The alpha quantile of the test statistic to be estimated. 
         E.g., for 90% confidence intervals, it should be 0.9 if the acceptance region of the test statistic is on the left of the critical value. 
@@ -70,11 +97,17 @@ def train_qr_algorithm(
     Raises
     ------
     ValueError
-        Only one of 'cat-gb', 'nn' or an instantiated custom quantile regressor (Any) is currently accepted as algorithm.
+        Only 'cat-gb' or an instantiated custom quantile regressor (Any) is
+        currently accepted as algorithm.
+    NotImplementedError
+        algorithm == 'nn' is not currently supported by this (lf2i-free)
+        adaptation -- the torch FeedForwardNN/QuantileLoss/LearnerRegression
+        machinery it depended on isn't available here. Use 'cat-gb' or pass
+        a pre-instantiated custom estimator instead.
     """
     if isinstance(alpha, Sequence):
         warnings.warn('You passed a sequence of levels alpha. Note that the current implementation cannot ensure quantile crossings will not happen.')
-    n_jobs = select_n_jobs(n_jobs)
+    n_jobs = _select_n_jobs(n_jobs)
 
     if isinstance(algorithm, str):
         if algorithm == "cat-gb":
@@ -100,38 +133,19 @@ def train_qr_algorithm(
                     loss_function=f'Quantile:alpha={alpha}' if isinstance(alpha, float) else f'MultiQuantile:alpha={alpha_string}',
                     **algorithm_kwargs
                 )
-            test_statistics, parameters = preprocess_train_quantile_regression(test_statistics, parameters, param_dim, algorithm)
+            test_statistics, parameters = _preprocess_train_quantile_regression(test_statistics, parameters, param_dim)
             algorithm.fit(X=parameters, y=test_statistics)
         elif algorithm == 'nn':
-            # TODO: implement some form of hyperparameter tuning
-            quantiles = [alpha] if isinstance(alpha, float) else alpha
-            nn_kwargs = {arg: algorithm_kwargs[arg] for arg in ['hidden_activation', 'dropout_p', 'batch_norm'] if arg in algorithm_kwargs}
-            feedforward_nn = FeedForwardNN(
-                input_d=parameters.shape[1], 
-                output_d=len(quantiles),
-                hidden_layer_shapes=algorithm_kwargs.get('hidden_layer_shapes', [64, 64]),
-                **nn_kwargs
+            raise NotImplementedError(
+                "algorithm='nn' relied on lf2i.calibration.torch_utils (FeedForwardNN/"
+                "QuantileLoss/LearnerRegression), which this adaptation does not port "
+                "(source unavailable locally, and not needed for 'cat-gb' use cases). "
+                "Use algorithm='cat-gb' or pass a pre-instantiated custom estimator."
             )
-            algorithm = LearnerRegression(
-                model=feedforward_nn, 
-                optimizer=torch.optim.Adam, 
-                loss=QuantileLoss(quantiles=quantiles), 
-                device='cpu', # "cuda" if torch.cuda.is_available() else 'cpu',
-                verbose=verbose
-            )
-            test_statistics, parameters = preprocess_train_quantile_regression(test_statistics, parameters, param_dim, algorithm)
-
-            learner_kwargs = {arg: algorithm_kwargs[arg] for arg in ['epochs', 'batch_size'] if arg in algorithm_kwargs}
-            if 'epochs' not in learner_kwargs:
-                learner_kwargs['epochs'] = 100
-            if 'batch_size' not in learner_kwargs:
-                learner_kwargs['batch_size'] = 64
-
-            algorithm.fit(X=parameters, y=test_statistics, **learner_kwargs)
         else:
-            raise ValueError(f"Only 'cat-gb', 'nn' or custom algorithm (Any) are currently supported, got {algorithm}")
+            raise ValueError(f"Only 'cat-gb' or a custom algorithm (Any) are currently supported, got {algorithm}")
     else:
-        test_statistics, parameters = preprocess_train_quantile_regression(test_statistics, parameters, param_dim, algorithm)
+        test_statistics, parameters = _preprocess_train_quantile_regression(test_statistics, parameters, param_dim)
         algorithm.fit(X=parameters, y=test_statistics)
 
     return algorithm

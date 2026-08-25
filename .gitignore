@@ -216,4 +216,6 @@ docs/_build/
 *.ckpt
 *.csv
 *.sh
+*.cbm
+catboost_info/
 data
