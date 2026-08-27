@@ -300,7 +300,8 @@ class inference:
             )
         return NLL_value_raw - denom_NLL_scale
 
-    def _scan_with_rmle(self, parameter_name, scan_points, seed_values, fit_strategy, freeze_params_all):
+    def _scan_with_rmle(self, parameter_name, scan_points, seed_values, fit_strategy,
+                         freeze_params_all, bounds=None):
         """
         Run one MIGRAD fit per value in ``scan_points``: fix ``parameter_name``
         to that value (plus everything in ``freeze_params_all``), float
@@ -332,6 +333,12 @@ class inference:
         freeze_params_all : list[str]
             Additional parameter names to fix (on top of ``parameter_name``)
             for every fit.
+        bounds : dict[str, tuple[float, float]] or None
+            Optional ``{name: (lo, hi)}`` limits applied via ``m_i.limits``
+            before each fit. Default ``None`` (unbounded, the historical
+            behavior) -- opt-in only, for callers that need the restricted
+            MLE to stay inside a trusted region (e.g. matching a downstream
+            model's training domain).
 
         Returns
         -------
@@ -356,6 +363,9 @@ class inference:
             m_i.errordef = Minuit.LEAST_SQUARES
             m_i.strategy = fit_strategy
             m_i.fixed[parameter_name] = True
+            if bounds:
+                for name, (lo, hi) in bounds.items():
+                    m_i.limits[name] = (lo, hi)
             for p in freeze_params_all:
                 m_i.fixed[p] = True
             m_i.migrad()
@@ -380,6 +390,7 @@ class inference:
                       focus_function: 'rv_continuous_frozen | None' = None,
                       nullHypothesis: 'float | None' = None,
                       return_rmle: bool = False,
+                      bounds: 'dict[str, tuple[float, float]] | None' = None,
                       size: int = 100) -> tuple[list[float]]:
         """
         Profile the NLL along `parameter_name` and compute a test statistic.
@@ -422,6 +433,11 @@ class inference:
             values -- see :meth:`_scan_with_rmle`. Default False preserves
             the original 2-tuple (or 4-tuple with ``doStatOnly``) return
             signature exactly.
+        bounds : dict[str, tuple[float, float]] or None
+            Optional ``{name: (lo, hi)}`` limits applied to every restricted
+            fit in the scan (both the main and ``doStatOnly`` branches) --
+            see :meth:`_scan_with_rmle`. Default ``None`` (unbounded,
+            identical to prior behavior for every existing caller).
         size : int
             Number of scan points. Ignored if `grid` is given.
 
@@ -456,7 +472,7 @@ class inference:
 
         scan_points = np.asarray(grid) if grid is not None else np.linspace(bound_range[0], bound_range[1], size)
         NLL_value_raw, restricted_mle = self._scan_with_rmle(
-            parameter_name, scan_points, self.initial_values, fit_strategy, freeze_params)
+            parameter_name, scan_points, self.initial_values, fit_strategy, freeze_params, bounds)
 
         NLL_value = self._to_test_statistic(scan_points, NLL_value_raw, focus_function)
 
@@ -481,7 +497,8 @@ class inference:
             freeze_params_StatOnly = list(freeze_params) + list(self.list_parameters[self.num_unconstrained_params:])
             scan_points_StatOnly = np.asarray(grid) if grid is not None else np.linspace(bound_range[0], bound_range[1], size)
             NLL_value_StatOnly_raw, restricted_mle_StatOnly = self._scan_with_rmle(
-                parameter_name, scan_points_StatOnly, self.pulls_global_fit, fit_strategy, freeze_params_StatOnly)
+                parameter_name, scan_points_StatOnly, self.pulls_global_fit, fit_strategy,
+                freeze_params_StatOnly, bounds)
 
             NLL_value_StatOnly = self._to_test_statistic(
                 scan_points_StatOnly, NLL_value_StatOnly_raw, focus_function)

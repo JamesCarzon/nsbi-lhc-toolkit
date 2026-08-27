@@ -251,18 +251,25 @@ train_quantile_regression:
   histogram_fit_config: "./config_fit_histogram.yml"
   measurement: "higgs_tautau_signal_strength"
   seed: 123
-  n_samples: 20000
+  n_samples: 25000  # was 20000; existing samples kept + supplemented, not
+                     # regenerated -- new samples drawn from the widened
+                     # mu_htautau prior below extend coverage into [3,10]
   n_jobs: -2  # joblib convention: -1 = all cores, -2 = all but one, etc.
               # (auto-capped at runtime by available RAM -- each worker
               # process independently loads its own ~2.5GB model copy)
   fit_strategy: 2
   freeze_params: []
   priors:
-    mu_htautau: [0.0, 3.0]
+    mu_htautau: [0.0, 10.0]  # was [0.0, 3.0] -- widened to match
+                              # construction_study's scan_range so QR is
+                              # never queried outside its own training domain
     TES: [-1.0, 1.0]
   test_statistics:
     scan_parameter: "mu_htautau"
-    scan_range: [0.0, 3.0]
+    scan_range: [0.0, 10.0]  # must move with priors.mu_htautau above --
+                              # nullHypothesis=mu_true snaps to the nearest
+                              # scan-grid point, so a mismatched range would
+                              # silently clamp high-mu samples to the wrong point
     scan_size: 41
     focus:
       a: 0.0
@@ -278,4 +285,45 @@ train_quantile_regression:
     results_path: "./output/train_quantile_regression/samples.csv"
     models_dir: "./output/train_quantile_regression/models/"
     plots_dir: "./output/plots/train_quantile_regression"
+
+
+# Construction (coverage) study: for a grid of true (mu_htautau, TES)
+# points, throws many toys, builds LRS/FTS confidence intervals using the
+# trained QR critical values, and checks coverage + interval length away
+# from the single calibration point. Histogram model only -- the QR models
+# were calibrated on its LRS/FTS distribution, not NSBI's.
+construction_study:
+  histogram_fit_config: "./config_fit_histogram.yml"
+  measurement: "higgs_tautau_signal_strength"
+  seed: 77
+  n_toys: 100
+  fit_strategy: 2
+  freeze_params: []
+  n_jobs: -2
+  grid:
+    mu_htautau: [0.0, 0.3, 0.6, 0.9, 1.2, 1.5, 1.8, 2.1, 2.4, 2.7, 3.0]
+    TES: [-1.0, 0.0, 1.0]
+  test_statistics:
+    scan_parameter: "mu_htautau"
+    scan_range: [0.0, 10.0]  # was [0.0, 3.0] -- the old range was an
+                              # arbitrary plotting window, not mu_htautau's
+                              # real bound ([0,10] in the fit config), and
+                              # was silently truncating CI upper bounds for
+                              # mu_true approaching/past 3
+    scan_size: 101  # was 41; widened proportionally (~same point spacing)
+                     # rather than fully preserving it (~134pts) to avoid
+                     # ~3.3x-ing per-toy compute cost
+    focus:
+      a: 0.0
+      b: 3.0
+      df: 15.0
+      mu: 1.0
+      sigma: 1.0
+  qr_models:
+    lrs_path: "./output/train_quantile_regression/models/lrs_qr_model.cbm"
+    fts_path: "./output/train_quantile_regression/models/fts_qr_model.cbm"
+  output:
+    results_path: "./output/construction_study/construction_results.csv"
+    summary_path: "./output/construction_study/construction_summary.csv"
+    plots_dir: "./output/plots/construction_study"
 
