@@ -41,6 +41,7 @@ from catboost import CatBoostRegressor
 import nsbi_common_utils
 from nsbi_common_utils.trunct import trunct
 from nsbi_common_utils.quantile_regression import train_qr_algorithm, _select_n_jobs
+from toy_study import load_statistics_config
 
 hep.style.use(hep.style.ATLAS)
 
@@ -75,6 +76,27 @@ def parse_args():
         "--n_jobs", type=int, default=None,
         help="Override the config's n_jobs (joblib convention: -1 = all cores, "
              "-2 = all but one, etc.).",
+    )
+    parser.add_argument(
+        "--seed", type=int, default=None,
+        help="Override the config's seed. Combined with --results_path, lets "
+             "independent machines each draw their own IID sample batch for "
+             "sharded data generation (see --samples_only) without racing on "
+             "the same output file or duplicating the same draws.",
+    )
+    parser.add_argument(
+        "--results_path", type=str, default=None,
+        help="Override the config's output.results_path (e.g. a per-shard "
+             "samples CSV when sharding data generation across machines).",
+    )
+    parser.add_argument(
+        "--samples_only", action="store_true",
+        help="Only run the toy-throwing/test-statistic data-generation phase "
+             "and exit -- skip QR training and example-plot generation. For "
+             "sharding data generation across independent machines: run this "
+             "on each shard (distinct --seed/--results_path), then merge the "
+             "resulting CSVs (scripts/merge_qr_shards.py) and do one "
+             "un-flagged run to train on the merged data.",
     )
     return parser.parse_args()
 
@@ -196,17 +218,26 @@ def _cap_n_jobs_by_memory(n_jobs, mem_per_worker_bytes=_EST_MEM_PER_WORKER_BYTES
     return n_jobs
 
 
+def _build_statistics(statistics_cfg):
+    """{name: focus_dict_or_None} -> {name: trunct(**focus_dict)_or_None}.
+    Built inside the worker (not passed as live objects) since frozen scipy
+    distributions aren't reliably picklable across joblib's process boundary."""
+    return {name: (trunct(**cfg) if cfg is not None else None)
+            for name, cfg in statistics_cfg.items()}
+
+
 def _process_one_sample(sample_index, mu_true, tes_true, rng_seed,
                          fit_config_path, measurement, scan_param, scan_grid,
-                         fit_strategy, freeze_params, focus_cfg,
+                         fit_strategy, freeze_params, statistics_cfg,
                          results_path, fieldnames):
-    """(ii)-(iv) for one (mu_true, tes_true) draw: throw a toy, evaluate LRS/FTS
-    at the null hypothesis, append the result row. Runs inside a joblib worker
-    (process or the calling process itself if n_jobs=1) -- takes only
-    picklable arguments, never the model object."""
+    """(ii)-(iv) for one (mu_true, tes_true) draw: throw a toy, evaluate every
+    configured named statistic at the null hypothesis in ONE
+    perform_multi_profile_scan call (shares the restricted-MLE fits across
+    all of them instead of re-scanning per statistic), append the result
+    row. Runs inside a joblib worker (process or the calling process itself
+    if n_jobs=1) -- takes only picklable arguments, never the model object."""
     model = _get_cached_model(fit_config_path, measurement)
-    focus_function = trunct(a=focus_cfg["a"], b=focus_cfg["b"], df=focus_cfg["df"],
-                             mu=focus_cfg["mu"], sigma=focus_cfg["sigma"])
+    statistics = _build_statistics(statistics_cfg)
 
     true_param_vec = np.array(model["init_values"], dtype=float, copy=True)
     true_param_vec[model["idx_mu"]]  = mu_true
@@ -217,21 +248,19 @@ def _process_one_sample(sample_index, mu_true, tes_true, rng_seed,
     toy = model["model"].throw_toy(true_param_vec, rng)
     model["model"].set_observed_data(**toy)
 
-    # (iii) evaluate LRS and FTS at the null hypothesis (mu_true) for this toy
-    _, lrs_value = model["inference"].perform_profile_scan(
+    # (iii) evaluate every configured statistic at the null hypothesis (mu_true)
+    _, stat_values = model["inference"].perform_multi_profile_scan(
         parameter_name=scan_param, grid=scan_grid, fit_strategy=fit_strategy,
-        freeze_params=freeze_params, focus_function=None, nullHypothesis=mu_true)
-    _, fts_value = model["inference"].perform_profile_scan(
-        parameter_name=scan_param, grid=scan_grid, fit_strategy=fit_strategy,
-        freeze_params=freeze_params, focus_function=focus_function, nullHypothesis=mu_true)
+        freeze_params=freeze_params, statistics=statistics, nullHypothesis=mu_true)
 
-    if not np.isfinite(lrs_value) or not np.isfinite(fts_value):
-        logger.warning(f"Non-finite test statistic at sample_index={sample_index}, "
+    non_finite = [name for name, v in stat_values.items() if not np.isfinite(v)]
+    if non_finite:
+        logger.warning(f"Non-finite test statistic(s) {non_finite} at sample_index={sample_index}, "
                         f"mu_true={mu_true}, tes_true={tes_true}")
 
-    # (iv) save (mu, nu, test stat) row
+    # (iv) save (mu, nu, {name: test stat}) row
     row = {"sample_index": sample_index, "mu_true": mu_true, "tes_true": tes_true,
-           "lrs_value": lrs_value, "fts_value": fts_value}
+           **{f"{name}_value": v for name, v in stat_values.items()}}
     append_result_row(results_path, row, fieldnames)
     return row
 
@@ -283,17 +312,27 @@ def save_nll_plot(scan_data, output_dir, output_name, parameter_label, scan_rang
     return output_path
 
 
+_ALPHA_CURVE_COLORS = ["crimson", "steelblue", "darkorange", "seagreen"]
+
+
 def generate_example_plots(fit_config_path, measurement, grid_points,
                             scan_param, scan_grid, scan_range, fit_strategy, freeze_params,
-                            focus_function, lrs_qr_path, fts_qr_path, plots_dir):
+                            statistics_cfg, alpha_levels, qr_models_dir, plots_dir):
     """For each (mu_true, tes_true) point on toy_study.py's grid, throw one
-    illustrative example toy, compute the LRS/FTS NLL scans plus the
-    restricted-MLE TES curve (all in the SAME perform_profile_scan calls,
-    via return_rmle=True -- no separate/redundant fitting loop), evaluate
-    the trained QR models along that restricted-MLE trajectory to get real
-    (non-flat) 1-sigma critical-value curves, and save a comparison plot."""
-    lrs_qr = CatBoostRegressor(); lrs_qr.load_model(lrs_qr_path)
-    fts_qr = CatBoostRegressor(); fts_qr.load_model(fts_qr_path)
+    illustrative example toy, compute every configured statistic's NLL scan
+    plus the restricted-MLE TES curve in ONE perform_multi_profile_scan call
+    (return_rmle=True -- no separate/redundant fitting loop, shared across
+    all statistics), evaluate each statistic's trained (multi-alpha) QR
+    model along that restricted-MLE trajectory, and save one comparison
+    plot PER (grid point, statistic) -- with 10 named statistics x 2 alpha
+    levels, putting everything on one figure would be illegible, so each
+    statistic gets its own raw-curve-plus-its-alpha-crit-curves plot."""
+    statistics = _build_statistics(statistics_cfg)
+    qr_models = {}
+    for name in statistics_cfg:
+        qr = CatBoostRegressor()
+        qr.load_model(os.path.join(qr_models_dir, f"{name}_qr_model.cbm"))
+        qr_models[name] = qr
 
     model = build_model(fit_config_path, measurement)
 
@@ -306,41 +345,35 @@ def generate_example_plots(fit_config_path, measurement, grid_points,
         toy = model["model"].throw_toy(true_param_vec, rng)
         model["model"].set_observed_data(**toy)
 
-        lrs_points, lrs_nll, lrs_rmle = model["inference"].perform_profile_scan(
+        _, stat_values, rmle = model["inference"].perform_multi_profile_scan(
             parameter_name=scan_param, grid=scan_grid, fit_strategy=fit_strategy,
-            freeze_params=freeze_params, focus_function=None, return_rmle=True)
-        fts_points, fts_nll, fts_rmle = model["inference"].perform_profile_scan(
-            parameter_name=scan_param, grid=scan_grid, fit_strategy=fit_strategy,
-            freeze_params=freeze_params, focus_function=focus_function, return_rmle=True)
+            freeze_params=freeze_params, statistics=statistics, return_rmle=True)
 
-        # lrs_rmle["TES"]/fts_rmle["TES"] profile the SAME likelihood
-        # (focus_function only affects the LRS/FTS post-processing, not
-        # the underlying restricted fits), so they should be numerically
-        # identical -- kept as separate return values for clarity and in
-        # case that assumption ever changes.
-        lrs_crit = lrs_qr.predict(np.column_stack([scan_grid, lrs_rmle["TES"]]))
-        fts_crit = fts_qr.predict(np.column_stack([scan_grid, fts_rmle["TES"]]))
-
-        scan_data = [
-            {'points': lrs_points, 'nll': lrs_nll, 'label': "LRS", 'style': "-", 'color': "black"},
-            {'points': fts_points, 'nll': fts_nll, 'label': "FTS", 'style': "--", 'color': "crimson"},
-            {'points': scan_grid, 'nll': lrs_crit, 'label': r"LRS 1$\sigma$ (QR)", 'style': ":", 'color': "black"},
-            {'points': scan_grid, 'nll': fts_crit, 'label': r"FTS 1$\sigma$ (QR)", 'style': ":", 'color': "crimson"},
-        ]
-        save_nll_plot(
-            scan_data, plots_dir,
-            f"nll_scan_qr_crit_mu{mu_true}_tes{tes_true}.png",
-            parameter_label=r'$\mu_{h\tau\tau}$' if scan_param == "mu_htautau" else scan_param,
-            scan_range=scan_range,
-        )
-        logger.info(f"Saved plot: {os.path.join(plots_dir, f'nll_scan_qr_crit_mu{mu_true}_tes{tes_true}.png')}")
+        for name in statistics_cfg:
+            crit = qr_models[name].predict(np.column_stack([scan_grid, rmle["TES"]]))  # shape (n_scan, n_alpha)
+            scan_data = [
+                {'points': scan_grid, 'nll': stat_values[name], 'label': name, 'style': "-", 'color': "black"},
+            ]
+            for i, lvl in enumerate(alpha_levels):
+                scan_data.append({
+                    'points': scan_grid, 'nll': crit[:, i],
+                    'label': rf"{name} {lvl['sigma']}$\sigma$ (QR)", 'style': ":",
+                    'color': _ALPHA_CURVE_COLORS[i % len(_ALPHA_CURVE_COLORS)],
+                })
+            out_name = f"nll_scan_qr_crit_{name}_mu{mu_true}_tes{tes_true}.png"
+            save_nll_plot(
+                scan_data, plots_dir, out_name,
+                parameter_label=r'$\mu_{h\tau\tau}$' if scan_param == "mu_htautau" else scan_param,
+                scan_range=scan_range,
+            )
+            logger.info(f"Saved plot: {os.path.join(plots_dir, out_name)}")
 
 
 def main():
     args = parse_args()
     config_workflow = load_config(args.config)["train_quantile_regression"]
 
-    seed          = config_workflow["seed"]
+    seed          = args.seed if args.seed is not None else config_workflow["seed"]
     n_samples     = args.n_samples if args.n_samples is not None else config_workflow["n_samples"]
     n_jobs_config = args.n_jobs if args.n_jobs is not None else config_workflow.get("n_jobs", -2)
     n_jobs        = _cap_n_jobs_by_memory(_select_n_jobs(n_jobs_config))
@@ -357,25 +390,27 @@ def main():
     scan_range = tuple(ts_config["scan_range"])
     scan_size  = ts_config["scan_size"]
     scan_grid  = np.linspace(scan_range[0], scan_range[1], scan_size)
-    focus_cfg  = ts_config["focus"]
-    focus_function = trunct(a=focus_cfg["a"], b=focus_cfg["b"], df=focus_cfg["df"],
-                             mu=focus_cfg["mu"], sigma=focus_cfg["sigma"])
+    statistics_cfg = load_statistics_config(ts_config)
 
-    qr_cfg = config_workflow["quantile_regression"]
+    qr_cfg      = config_workflow["quantile_regression"]
+    alpha_levels = qr_cfg["alpha_levels"]
+    alphas       = [lvl["alpha"] for lvl in alpha_levels]
 
-    results_path = config_workflow["output"]["results_path"]
+    results_path = args.results_path if args.results_path is not None else config_workflow["output"]["results_path"]
     models_dir   = config_workflow["output"]["models_dir"]
     plots_dir    = config_workflow["output"]["plots_dir"]
 
     logger.info(f"Resolved n_jobs={n_jobs} (from config/CLI value {n_jobs_config})")
+    logger.info(f"{len(statistics_cfg)} named statistics configured: {list(statistics_cfg)}")
 
-    # --- (i)-(iv): draw (mu, TES), throw a toy per draw, evaluate LRS/FTS at
-    # the null, save -- parallelized across CPU cores via joblib ---
+    # --- (i)-(iv): draw (mu, TES), throw a toy per draw, evaluate every
+    # configured statistic at the null, save -- parallelized across CPU
+    # cores via joblib ---
     completed = load_completed_samples(results_path)
-    fieldnames = ["sample_index", "mu_true", "tes_true", "lrs_value", "fts_value"]
+    fieldnames = ["sample_index", "mu_true", "tes_true"] + [f"{name}_value" for name in statistics_cfg]
 
     logger.info(f"Drawing {n_samples} (mu, TES) samples from uniform priors "
-                f"mu~{mu_prior_range}, TES~{tes_prior_range}")
+                f"mu~{mu_prior_range}, TES~{tes_prior_range} (seed={seed})")
     if completed:
         logger.info(f"Resuming: {len(completed)} samples already recorded, will be skipped")
 
@@ -396,38 +431,40 @@ def main():
             delayed(_process_one_sample)(
                 i, float(mu_draws[i]), float(tes_draws[i]), toy_seeds[i],
                 fit_config_path, measurement, scan_param, scan_grid,
-                fit_strategy, freeze_params, focus_cfg,
+                fit_strategy, freeze_params, statistics_cfg,
                 results_path, fieldnames,
             )
             for i in todo
         )
 
-    # --- (v): train QR models for the 1-sigma critical value of each statistic,
-    # LRS and FTS concurrently, each internally multi-threaded ---
+    if args.samples_only:
+        logger.info("--samples_only: data generation complete, skipping QR training/plots.")
+        return
+
+    # --- (v): train one (multi-alpha) QR model per named statistic, all
+    # concurrently, each internally multi-threaded ---
     logger.info("All samples collected. Training quantile regression models.")
     df = pd.read_csv(results_path)
     parameters = df[["mu_true", "tes_true"]].to_numpy()
 
     os.makedirs(models_dir, exist_ok=True)
 
-    # Split available cores between the 2 concurrent outer training jobs so
+    # Split available cores between the N concurrent outer training jobs so
     # each CatBoost fit's internal thread_count doesn't oversubscribe.
-    inner_threads = max(1, n_jobs // 2)
-    lrs_qr_path = os.path.join(models_dir, "lrs_qr_model.cbm")
-    fts_qr_path = os.path.join(models_dir, "fts_qr_model.cbm")
+    n_stats = len(statistics_cfg)
+    inner_threads = max(1, n_jobs // n_stats)
+    qr_paths = {name: os.path.join(models_dir, f"{name}_qr_model.cbm") for name in statistics_cfg}
+    qr_cfg_multi_alpha = {**qr_cfg, "alpha": alphas}
 
-    Parallel(n_jobs=2, backend="loky")(
-        delayed(_train_one_qr)(y, parameters, qr_cfg, path, inner_threads)
-        for y, path in [
-            (df["lrs_value"].to_numpy(), lrs_qr_path),
-            (df["fts_value"].to_numpy(), fts_qr_path),
-        ]
+    Parallel(n_jobs=min(n_stats, n_jobs), backend="loky")(
+        delayed(_train_one_qr)(df[f"{name}_value"].to_numpy(), parameters, qr_cfg_multi_alpha, path, inner_threads)
+        for name, path in qr_paths.items()
     )
-    logger.info(f"Saved LRS quantile regression model: {lrs_qr_path}")
-    logger.info(f"Saved FTS quantile regression model: {fts_qr_path}")
+    for name, path in qr_paths.items():
+        logger.info(f"Saved {name} quantile regression model ({len(alphas)} alpha levels): {path}")
 
     # --- example plots: QR-predicted critical-value curves (via restricted
-    # MLE) overlaid on example LRS/FTS scans, on toy_study.py's grid ---
+    # MLE) overlaid on example scans, on toy_study.py's grid ---
     logger.info("Generating example QR-critical-value plots on toy_study's grid.")
     toy_study_grid_cfg = load_config(args.config)["toy_study"]["grid"]
     if "points" in toy_study_grid_cfg:
@@ -437,7 +474,7 @@ def main():
     generate_example_plots(
         fit_config_path, measurement, toy_grid_points,
         scan_param, scan_grid, scan_range, fit_strategy, freeze_params,
-        focus_function, lrs_qr_path, fts_qr_path, plots_dir,
+        statistics_cfg, alpha_levels, models_dir, plots_dir,
     )
 
     logger.info("train_quantile_regression workflow completed successfully.")

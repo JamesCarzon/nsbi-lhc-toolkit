@@ -519,4 +519,98 @@ class inference:
 
         else:
             return (scan_points_out, NLL_value_out) + ((restricted_mle_out,) if return_rmle else ())
-    
+
+    def perform_multi_profile_scan(self,
+                      parameter_name: str = '',
+                      bound_range: tuple[float] = (0.0, 3.0),
+                      grid: 'list[float] | None' = None,
+                      fit_strategy: int = 2,
+                      freeze_params: list[str] = [],
+                      doStatOnly: bool = False,
+                      isConstrainedNP: bool = False,
+                      statistics: 'dict[str, rv_continuous_frozen | None] | None' = None,
+                      nullHypothesis: 'float | None' = None,
+                      return_rmle: bool = False,
+                      bounds: 'dict[str, tuple[float, float]] | None' = None,
+                      size: int = 100) -> tuple:
+        """
+        Like :meth:`perform_profile_scan`, but computes the restricted-MLE
+        scan ONCE (:meth:`_scan_with_rmle`) and derives every named test
+        statistic in ``statistics`` from that single pass via
+        :meth:`_to_test_statistic`, instead of re-running the full MIGRAD
+        scan once per statistic. LRS and every FTS variant share the
+        identical restricted fits and only differ in the cheap
+        focus-weighted post-processing, so this is strictly cheaper than
+        calling :meth:`perform_profile_scan` once per named statistic while
+        being numerically identical to doing so.
+
+        Parameters
+        ----------
+        statistics : dict[str, rv_continuous_frozen | None] or None
+            ``{name: focus_function_or_None}`` -- ``None`` selects LRS for
+            that name, a frozen scipy distribution selects FTS. Defaults to
+            ``{"LRS": None}`` if not given.
+        (all other parameters match :meth:`perform_profile_scan` exactly)
+
+        Returns
+        -------
+        scan_points : array-like or float
+        test_statistics : dict[str, array-like or float]
+            One entry per key in ``statistics``.
+        restricted_mle : dict[str, array-like or float], optional
+            Returned only when ``return_rmle=True``.
+        scan_points_StatOnly, test_statistics_StatOnly, restricted_mle_StatOnly : optional
+            Returned only when ``doStatOnly=True`` (mirrors
+            :meth:`perform_profile_scan`'s StatOnly variants).
+        """
+        statistics = statistics or {"LRS": None}
+
+        scan_points = np.asarray(grid) if grid is not None else np.linspace(bound_range[0], bound_range[1], size)
+        NLL_value_raw, restricted_mle = self._scan_with_rmle(
+            parameter_name, scan_points, self.initial_values, fit_strategy, freeze_params, bounds)
+
+        test_statistics = {name: self._to_test_statistic(scan_points, NLL_value_raw, ff)
+                            for name, ff in statistics.items()}
+
+        if nullHypothesis is not None:
+            idx = int(np.argmin(np.abs(scan_points - nullHypothesis)))
+            scan_points_out = scan_points[idx]
+            test_statistics_out = {name: arr[idx] for name, arr in test_statistics.items()}
+            restricted_mle_out = {name: arr[idx] for name, arr in restricted_mle.items()}
+        else:
+            scan_points_out, test_statistics_out = scan_points, test_statistics
+            restricted_mle_out = restricted_mle
+
+        if doStatOnly:
+            if self.pulls_global_fit is None:
+                raise RuntimeError(
+                    "perform_fit() must be called before doStatOnly=True, "
+                    "so nuisance parameters can be fixed at their global-fit values."
+                )
+
+            freeze_params_StatOnly = list(freeze_params) + list(self.list_parameters[self.num_unconstrained_params:])
+            scan_points_StatOnly = np.asarray(grid) if grid is not None else np.linspace(bound_range[0], bound_range[1], size)
+            NLL_value_StatOnly_raw, restricted_mle_StatOnly = self._scan_with_rmle(
+                parameter_name, scan_points_StatOnly, self.pulls_global_fit, fit_strategy,
+                freeze_params_StatOnly, bounds)
+
+            test_statistics_StatOnly = {name: self._to_test_statistic(scan_points_StatOnly, NLL_value_StatOnly_raw, ff)
+                                         for name, ff in statistics.items()}
+
+            if nullHypothesis is not None:
+                idx = int(np.argmin(np.abs(scan_points_StatOnly - nullHypothesis)))
+                scan_points_StatOnly_out = scan_points_StatOnly[idx]
+                test_statistics_StatOnly_out = {name: arr[idx] for name, arr in test_statistics_StatOnly.items()}
+                restricted_mle_StatOnly_out = {name: arr[idx] for name, arr in restricted_mle_StatOnly.items()}
+            else:
+                scan_points_StatOnly_out, test_statistics_StatOnly_out = scan_points_StatOnly, test_statistics_StatOnly
+                restricted_mle_StatOnly_out = restricted_mle_StatOnly
+
+            base = (scan_points_out, test_statistics_out) + ((restricted_mle_out,) if return_rmle else ())
+            stat_only = (scan_points_StatOnly_out, test_statistics_StatOnly_out) + \
+                        ((restricted_mle_StatOnly_out,) if return_rmle else ())
+            return base + stat_only
+
+        else:
+            return (scan_points_out, test_statistics_out) + ((restricted_mle_out,) if return_rmle else ())
+

@@ -1,6 +1,7 @@
 import os
 import csv
 import time
+import itertools
 import argparse
 import logging
 import warnings
@@ -59,6 +60,36 @@ def parse_args():
 def load_config(path):
     with open(path, "r") as f:
         return yaml.safe_load(f)
+
+
+def load_statistics_config(test_statistics_cfg):
+    """Expand a `test_statistics.statistics` config list into a flat
+    {name: focus_dict_or_None} mapping. Each entry is either:
+      - {"name": str, "focus": dict_or_None} -- passed through as-is
+        (focus=None selects LRS for that name).
+      - {"name_template": str, "focus_grid": dict} -- expanded via the
+        cross product of any list-valued keys in focus_grid (scalar keys
+        stay fixed across the sweep), with name_template.format(**combo)
+        used to name each resulting entry.
+
+    Returns plain dicts (not live scipy frozen-distribution objects) --
+    frozen distributions aren't reliably picklable across joblib's process
+    boundary, so callers should build trunct(**focus_dict) themselves,
+    inside the worker, exactly where the focus function is actually needed.
+    """
+    statistics = {}
+    for entry in test_statistics_cfg["statistics"]:
+        if "focus_grid" in entry:
+            grid = entry["focus_grid"]
+            swept_keys = [k for k, v in grid.items() if isinstance(v, list)]
+            fixed = {k: v for k, v in grid.items() if k not in swept_keys}
+            for combo in itertools.product(*(grid[k] for k in swept_keys)):
+                combo_dict = dict(zip(swept_keys, combo))
+                name = entry["name_template"].format(**combo_dict)
+                statistics[name] = {**fixed, **combo_dict}
+        else:
+            statistics[entry["name"]] = entry["focus"]
+    return statistics
 
 
 def load_completed_toys(results_path):

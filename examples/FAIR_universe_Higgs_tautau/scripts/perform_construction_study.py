@@ -1,10 +1,13 @@
 """
 For a grid of true (mu_htautau, TES) values, throw many toys and construct
-LRS and FTS confidence intervals using the trained quantile-regression
-critical values (histogram model only -- the QR models were calibrated on
-its LRS/FTS distribution, not NSBI's). Save the intervals, then aggregate
-average length and coverage proportion per grid point and plot paired
-LRS-vs-FTS boxplots as a function of mu.
+confidence intervals -- for every configured named test statistic (LRS and
+each FTS variant) x every configured confidence level (e.g. 1sigma,
+2sigma) -- using the trained quantile-regression critical values
+(histogram model only -- the QR models were calibrated on its test-
+statistic distributions, not NSBI's). Save the intervals, then aggregate
+average length and coverage proportion per grid point and plot grouped
+boxplots (one box per statistic) as a function of mu, one plot per
+confidence level.
 
 Add this to the pipeline.
 """
@@ -35,10 +38,9 @@ import mplhep as hep
 from joblib import Parallel, delayed
 from catboost import CatBoostRegressor
 
-from nsbi_common_utils.trunct import trunct
 from nsbi_common_utils.quantile_regression import _select_n_jobs
-from toy_study import build_model, load_config, append_result_row
-from train_quantile_regression import _cap_n_jobs_by_memory
+from toy_study import build_model, load_config, append_result_row, load_statistics_config
+from train_quantile_regression import _cap_n_jobs_by_memory, _build_statistics
 
 jax.config.update("jax_enable_x64", True)
 
@@ -59,6 +61,14 @@ hep.style.use(hep.style.ATLAS)
 # RMLE-TES wander unbounded (as it does everywhere else) was empirically
 # confirmed to cause the uneven coverage seen in the first construction run.
 SCAN_BOUNDS = {"TES": (-1.0, 1.0), "JES": (-1.0, 1.0)}
+
+# The scan/QR-training domain is intentionally wider than the physical
+# mu_htautau range (extends to negative mu -- see config.pipeline.yaml's
+# priors.mu_htautau comment) so the profile scan and FTS's focus-weighted
+# integral aren't artificially truncated right at the mu=0 boundary. But a
+# reported confidence interval should still be physically meaningful, so
+# _construct_ci's lower bound gets floored back to this value.
+MU_FLOOR = 0.0
 
 
 def parse_args():
@@ -98,45 +108,65 @@ def load_completed(results_path):
 
 
 # Module-level, per-process cache: mirrors train_quantile_regression.py's
-# _get_cached_model, but also holds the two loaded QR models, since a joblib
-# worker process services many delayed() calls and should pay the expensive
-# workspace/JIT build + model-file load cost once, not once per toy.
+# _get_cached_model, but also holds the loaded (multi-alpha) QR models, one
+# per named statistic, since a joblib worker process services many
+# delayed() calls and should pay the expensive workspace/JIT build +
+# model-file load cost once, not once per toy.
 _worker_cache = {}
 
 
-def _get_cached(fit_config_path, measurement, lrs_qr_path, fts_qr_path):
-    key = (fit_config_path, measurement, lrs_qr_path, fts_qr_path)
+def _get_cached(fit_config_path, measurement, qr_models_dir, statistic_names):
+    key = (fit_config_path, measurement, qr_models_dir, tuple(statistic_names))
     if key not in _worker_cache:
         model = build_model(fit_config_path, measurement)
-        lrs_qr = CatBoostRegressor(); lrs_qr.load_model(lrs_qr_path)
-        fts_qr = CatBoostRegressor(); fts_qr.load_model(fts_qr_path)
-        _worker_cache[key] = {"model": model, "lrs_qr": lrs_qr, "fts_qr": fts_qr}
+        qr_models = {}
+        for name in statistic_names:
+            qr = CatBoostRegressor()
+            qr.load_model(os.path.join(qr_models_dir, f"{name}_qr_model.cbm"))
+            qr_models[name] = qr
+        _worker_cache[key] = {"model": model, "qr_models": qr_models}
     return _worker_cache[key]
 
 
-def _construct_ci(scan_grid, nll, crit, true_value):
+def _construct_ci(scan_grid, nll, crit, true_value, floor=None):
     """The accepted region is where the test statistic falls at/below the
     QR-predicted critical value; the CI is [min, max] of the accepted grid
     points (a standard grid-scan CI approximation, resolution-limited by
-    scan_size). Empty acceptance -> NaN bounds, zero length, no coverage."""
+    scan_size). Empty acceptance -> NaN bounds, zero length, no coverage.
+
+    `floor`, if given, truncates only the reported lower bound (e.g. to
+    mu_htautau's physical floor of 0) -- the accepted-region min/max above
+    is still computed over the FULL (unclipped) scan_grid/nll passed in, so
+    the underlying MIGRAD solutions and (for FTS) the focus-weighted
+    integral already ran over the whole configured range; only the
+    reported interval gets clipped. If the entire accepted region sits
+    below the floor, the truncated interval is empty (treated the same as
+    an empty acceptance)."""
     accepted = nll <= crit
     if not np.any(accepted):
         return np.nan, np.nan, 0.0, False
     lo, hi = float(scan_grid[accepted].min()), float(scan_grid[accepted].max())
+    if floor is not None:
+        lo = max(lo, floor)
+        if lo > hi:
+            return np.nan, np.nan, 0.0, False
     return lo, hi, hi - lo, bool(lo <= true_value <= hi)
 
 
 def _process_one_toy(mu_true, tes_true, toy_index, rng_seed,
                       fit_config_path, measurement, scan_param, scan_grid,
-                      fit_strategy, freeze_params, focus_cfg,
-                      lrs_qr_path, fts_qr_path, results_path, fieldnames):
-    """One toy at one grid point: throw it, scan LRS/FTS (with restricted
-    MLE, needed to evaluate the QR models), construct both confidence
-    intervals, append the result row. Runs inside a joblib worker."""
-    cached = _get_cached(fit_config_path, measurement, lrs_qr_path, fts_qr_path)
+                      fit_strategy, freeze_params, statistics_cfg, alpha_levels,
+                      qr_models_dir, results_path, fieldnames):
+    """One toy at one grid point: throw it, scan every configured statistic
+    in ONE perform_multi_profile_scan call (shares the restricted-MLE fits
+    across all of them -- was 2 full MIGRAD-scan passes per toy for LRS/FTS
+    alone, now 1 regardless of how many statistics are configured),
+    construct one confidence interval per (statistic, alpha level) pair,
+    append the result row. Runs inside a joblib worker."""
+    statistic_names = list(statistics_cfg)
+    cached = _get_cached(fit_config_path, measurement, qr_models_dir, statistic_names)
     model = cached["model"]
-    focus_function = trunct(a=focus_cfg["a"], b=focus_cfg["b"], df=focus_cfg["df"],
-                             mu=focus_cfg["mu"], sigma=focus_cfg["sigma"])
+    statistics = _build_statistics(statistics_cfg)
 
     true_param_vec = np.array(model["init_values"], dtype=float, copy=True)
     true_param_vec[model["idx_mu"]]  = mu_true
@@ -146,48 +176,45 @@ def _process_one_toy(mu_true, tes_true, toy_index, rng_seed,
     toy = model["model"].throw_toy(true_param_vec, rng)
     model["model"].set_observed_data(**toy)
 
-    lrs_points, lrs_nll, lrs_rmle = model["inference"].perform_profile_scan(
+    scan_points, stat_values, rmle = model["inference"].perform_multi_profile_scan(
         parameter_name=scan_param, grid=scan_grid, fit_strategy=fit_strategy,
-        freeze_params=freeze_params, focus_function=None, return_rmle=True,
-        bounds=SCAN_BOUNDS)
-    fts_points, fts_nll, fts_rmle = model["inference"].perform_profile_scan(
-        parameter_name=scan_param, grid=scan_grid, fit_strategy=fit_strategy,
-        freeze_params=freeze_params, focus_function=focus_function, return_rmle=True,
+        freeze_params=freeze_params, statistics=statistics, return_rmle=True,
         bounds=SCAN_BOUNDS)
 
-    lrs_crit = cached["lrs_qr"].predict(np.column_stack([scan_grid, lrs_rmle["TES"]]))
-    fts_crit = cached["fts_qr"].predict(np.column_stack([scan_grid, fts_rmle["TES"]]))
+    row = {"mu_true": mu_true, "tes_true": tes_true, "toy_index": toy_index}
+    for name in statistic_names:
+        crit = cached["qr_models"][name].predict(np.column_stack([scan_grid, rmle["TES"]]))  # (n_scan, n_alpha)
+        for i, lvl in enumerate(alpha_levels):
+            lo, hi, length, covered = _construct_ci(scan_points, stat_values[name], crit[:, i], mu_true, floor=MU_FLOOR)
+            prefix = f"{name}_{lvl['sigma']}sigma"
+            row[f"{prefix}_lower"]   = lo
+            row[f"{prefix}_upper"]   = hi
+            row[f"{prefix}_length"]  = length
+            row[f"{prefix}_covered"] = covered
 
-    lrs_lo, lrs_hi, lrs_len, lrs_cov = _construct_ci(lrs_points, lrs_nll, lrs_crit, mu_true)
-    fts_lo, fts_hi, fts_len, fts_cov = _construct_ci(fts_points, fts_nll, fts_crit, mu_true)
-
-    row = {
-        "mu_true": mu_true, "tes_true": tes_true, "toy_index": toy_index,
-        "lrs_lower": lrs_lo, "lrs_upper": lrs_hi, "lrs_length": lrs_len, "lrs_covered": lrs_cov,
-        "fts_lower": fts_lo, "fts_upper": fts_hi, "fts_length": fts_len, "fts_covered": fts_cov,
-    }
     append_result_row(results_path, row, fieldnames)
 
 
-def save_boxplot(summary, mu_values, value_col_lrs, value_col_fts, ylabel,
+def save_boxplot(summary, mu_values, value_cols, labels, ylabel,
                   plots_dir, output_name, reference_line=None, ylim=None):
-    """Paired LRS-vs-FTS boxplot as a function of mu, boxing the spread
-    across TES (from the per-(mu,tes) summary table) at each mu tick."""
+    """Grouped boxplot as a function of mu -- one box per (value_cols[i],
+    labels[i]) series at each mu tick, boxing the spread across TES (from
+    the per-(mu,tes) summary table)."""
     os.makedirs(plots_dir, exist_ok=True)
 
-    lrs_data = [summary.loc[np.isclose(summary["mu_true"], mu), value_col_lrs].values for mu in mu_values]
-    fts_data = [summary.loc[np.isclose(summary["mu_true"], mu), value_col_fts].values for mu in mu_values]
+    n_series = len(value_cols)
+    colors = plt.cm.tab10(np.linspace(0, 1, 10))
+    positions_base = np.arange(len(mu_values)) * (n_series + 1)
 
-    positions_lrs = np.arange(len(mu_values)) * 3
-    positions_fts = positions_lrs + 1
-
-    fig, ax = plt.subplots(figsize=(14, 7))
-    bp_lrs = ax.boxplot(lrs_data, positions=positions_lrs, widths=0.8, patch_artist=True)
-    bp_fts = ax.boxplot(fts_data, positions=positions_fts, widths=0.8, patch_artist=True)
-    for box in bp_lrs["boxes"]:
-        box.set_facecolor("black")
-    for box in bp_fts["boxes"]:
-        box.set_facecolor("crimson")
+    fig, ax = plt.subplots(figsize=(max(14, n_series * len(mu_values) * 0.4), 7))
+    legend_handles = []
+    for i, (col, label) in enumerate(zip(value_cols, labels)):
+        data = [summary.loc[np.isclose(summary["mu_true"], mu), col].values for mu in mu_values]
+        positions = positions_base + i
+        bp = ax.boxplot(data, positions=positions, widths=0.8, patch_artist=True)
+        for box in bp["boxes"]:
+            box.set_facecolor(colors[i % len(colors)])
+        legend_handles.append(bp["boxes"][0])
 
     if reference_line is not None:
         ax.axhline(reference_line, color="gray", linestyle=":", linewidth=2)
@@ -197,11 +224,11 @@ def save_boxplot(summary, mu_values, value_col_lrs, value_col_fts, ylabel,
         ax.set_ylim(bottom=bottom if bottom is not None else ax.get_ylim()[0],
                     top=top if top is not None else ax.get_ylim()[1])
 
-    ax.set_xticks(positions_lrs + 0.5)
+    ax.set_xticks(positions_base + (n_series - 1) / 2)
     ax.set_xticklabels([f"{mu:.1f}" for mu in mu_values])
     ax.set_xlabel(r"$\mu_{h\tau\tau}$ (true)", fontsize=18)
     ax.set_ylabel(ylabel, fontsize=18)
-    ax.legend([bp_lrs["boxes"][0], bp_fts["boxes"][0]], ["LRS", "FTS"], fontsize=14, frameon=False)
+    ax.legend(legend_handles, labels, fontsize=10, frameon=False, ncol=min(n_series, 5))
 
     hep.atlas.label(data=False, label="Internal", loc=0, ax=ax)
     fig.tight_layout()
@@ -230,10 +257,11 @@ def main():
     scan_range   = tuple(ts_config["scan_range"])
     scan_size    = ts_config["scan_size"]
     scan_grid    = np.linspace(scan_range[0], scan_range[1], scan_size)
-    focus_cfg    = ts_config["focus"]
+    statistics_cfg = load_statistics_config(ts_config)
+    statistic_names = list(statistics_cfg)
 
-    lrs_qr_path  = config_workflow["qr_models"]["lrs_path"]
-    fts_qr_path  = config_workflow["qr_models"]["fts_path"]
+    alpha_levels  = load_config(args.config)["train_quantile_regression"]["quantile_regression"]["alpha_levels"]
+    qr_models_dir = config_workflow["qr_models_dir"]
 
     results_path = config_workflow["output"]["results_path"]
     summary_path = config_workflow["output"]["summary_path"]
@@ -248,11 +276,11 @@ def main():
     child_seeds = np.random.SeedSequence(seed).spawn(n_total)
 
     completed = load_completed(results_path)
-    fieldnames = [
-        "mu_true", "tes_true", "toy_index",
-        "lrs_lower", "lrs_upper", "lrs_length", "lrs_covered",
-        "fts_lower", "fts_upper", "fts_length", "fts_covered",
-    ]
+    fieldnames = ["mu_true", "tes_true", "toy_index"]
+    for name in statistic_names:
+        for lvl in alpha_levels:
+            prefix = f"{name}_{lvl['sigma']}sigma"
+            fieldnames += [f"{prefix}_lower", f"{prefix}_upper", f"{prefix}_length", f"{prefix}_covered"]
 
     logger.info(f"Grid: {len(grid_points)} points x {n_toys} toys = {n_total} total toys")
     if completed:
@@ -275,37 +303,70 @@ def main():
             delayed(_process_one_toy)(
                 mu_true, tes_true, toy_index, rng_seed,
                 fit_config_path, measurement, scan_param, scan_grid,
-                fit_strategy, freeze_params, focus_cfg,
-                lrs_qr_path, fts_qr_path, results_path, fieldnames,
+                fit_strategy, freeze_params, statistics_cfg, alpha_levels,
+                qr_models_dir, results_path, fieldnames,
             )
             for mu_true, tes_true, toy_index, rng_seed in tasks
         )
 
     logger.info("All toys complete. Aggregating summary statistics.")
     df = pd.read_csv(results_path)
-    summary = df.groupby(["mu_true", "tes_true"]).agg(
-        lrs_avg_length=("lrs_length", "mean"),
-        lrs_coverage=("lrs_covered", "mean"),
-        fts_avg_length=("fts_length", "mean"),
-        fts_coverage=("fts_covered", "mean"),
-        n_toys=("toy_index", "count"),
-    ).reset_index()
+    agg_kwargs = {}
+    for name in statistic_names:
+        for lvl in alpha_levels:
+            prefix = f"{name}_{lvl['sigma']}sigma"
+            agg_kwargs[f"{prefix}_avg_length"] = (f"{prefix}_length", "mean")
+            agg_kwargs[f"{prefix}_coverage"]   = (f"{prefix}_covered", "mean")
+            # Fraction of toys where no scan point was accepted anywhere (the
+            # test statistic never dipped below its QR-predicted critical
+            # value) -- _construct_ci reports these as NaN lower/upper bounds,
+            # zero length, not covered. Much more common for FTS than LRS
+            # (LRS is always min-subtracted per toy, guaranteeing at least one
+            # accepted point at its own minimum; FTS's toy-specific
+            # focus-weighted denominator has no such guarantee).
+            agg_kwargs[f"{prefix}_nan_rate"] = (f"{prefix}_lower", lambda x: x.isna().mean())
+    summary = df.groupby(["mu_true", "tes_true"]).agg(n_toys=("toy_index", "count"), **agg_kwargs).reset_index()
     os.makedirs(os.path.dirname(summary_path), exist_ok=True)
     summary.to_csv(summary_path, index=False)
     logger.info(f"Saved summary: {summary_path}")
 
-    logger.info("Generating boxplots.")
-    target_coverage = load_config(args.config)["train_quantile_regression"]["quantile_regression"]["alpha"]
-    save_boxplot(
-        summary, mu_grid, "lrs_avg_length", "fts_avg_length",
-        ylabel="Average CI length", plots_dir=plots_dir, output_name="length_boxplot.png",
-        ylim=(0, None),
-    )
-    save_boxplot(
-        summary, mu_grid, "lrs_coverage", "fts_coverage",
-        ylabel="Coverage proportion", plots_dir=plots_dir, output_name="coverage_boxplot.png",
-        reference_line=target_coverage, ylim=(0, 1),
-    )
+    logger.info("Generating boxplots (one length + one coverage plot per confidence level).")
+    for lvl in alpha_levels:
+        sigma = lvl["sigma"]
+        length_cols   = [f"{name}_{sigma}sigma_avg_length" for name in statistic_names]
+        coverage_cols = [f"{name}_{sigma}sigma_coverage" for name in statistic_names]
+        save_boxplot(
+            summary, mu_grid, length_cols, statistic_names,
+            ylabel=f"Average CI length ({sigma}$\\sigma$)", plots_dir=plots_dir,
+            output_name=f"length_boxplot_{sigma}sigma.png", ylim=(0, None),
+        )
+        save_boxplot(
+            summary, mu_grid, coverage_cols, statistic_names,
+            ylabel=f"Coverage proportion ({sigma}$\\sigma$)", plots_dir=plots_dir,
+            output_name=f"coverage_boxplot_{sigma}sigma.png",
+            reference_line=lvl["alpha"], ylim=(0, 1),
+        )
+
+    logger.info("Generating paired LRS-vs-each-FTS-variant boxplots.")
+    fts_names = [name for name in statistic_names if name != "LRS"]
+    for lvl in alpha_levels:
+        sigma = lvl["sigma"]
+        for fts_name in fts_names:
+            save_boxplot(
+                summary, mu_grid,
+                [f"LRS_{sigma}sigma_avg_length", f"{fts_name}_{sigma}sigma_avg_length"],
+                ["LRS", fts_name],
+                ylabel=f"Average CI length ({sigma}$\\sigma$)", plots_dir=plots_dir,
+                output_name=f"length_boxplot_{sigma}sigma_LRS_vs_{fts_name}.png", ylim=(0, None),
+            )
+            save_boxplot(
+                summary, mu_grid,
+                [f"LRS_{sigma}sigma_coverage", f"{fts_name}_{sigma}sigma_coverage"],
+                ["LRS", fts_name],
+                ylabel=f"Coverage proportion ({sigma}$\\sigma$)", plots_dir=plots_dir,
+                output_name=f"coverage_boxplot_{sigma}sigma_LRS_vs_{fts_name}.png",
+                reference_line=lvl["alpha"], ylim=(0, 1),
+            )
 
     logger.info("Construction study workflow completed successfully.")
 

@@ -251,35 +251,47 @@ train_quantile_regression:
   histogram_fit_config: "./config_fit_histogram.yml"
   measurement: "higgs_tautau_signal_strength"
   seed: 123
-  n_samples: 25000  # was 20000; existing samples kept + supplemented, not
-                     # regenerated -- new samples drawn from the widened
-                     # mu_htautau prior below extend coverage into [3,10]
+  n_samples: 25000  # per-shard count -- 4 machines each independently run
+                     # with a distinct --seed/--results_path (--samples_only),
+                     # merged afterward via merge_qr_shards.py for ~100000 total
   n_jobs: -2  # joblib convention: -1 = all cores, -2 = all but one, etc.
               # (auto-capped at runtime by available RAM -- each worker
               # process independently loads its own ~2.5GB model copy)
   fit_strategy: 2
   freeze_params: []
   priors:
-    mu_htautau: [0.0, 10.0]  # was [0.0, 3.0] -- widened to match
-                              # construction_study's scan_range so QR is
-                              # never queried outside its own training domain
+    mu_htautau: [-1.0, 5.0]  # was [0.0, 5.0] -- extended below the physical
+                              # floor so the profile scan/QR training can
+                              # evaluate the likelihood smoothly near mu=0
+                              # instead of stopping exactly at the boundary
+                              # (verified: NLL stays finite down to mu=-1 for
+                              # this dataset -- signal is a small perturbation
+                              # relative to background). Reported intervals
+                              # are floored back to mu=0 downstream, in
+                              # perform_construction_study.py.
     TES: [-1.0, 1.0]
   test_statistics:
     scan_parameter: "mu_htautau"
-    scan_range: [0.0, 10.0]  # must move with priors.mu_htautau above --
+    scan_range: [-1.0, 5.0]  # must move with priors.mu_htautau above --
                               # nullHypothesis=mu_true snaps to the nearest
                               # scan-grid point, so a mismatched range would
-                              # silently clamp high-mu samples to the wrong point
-    scan_size: 41
-    focus:
-      a: 0.0
-      b: 3.0
-      df: 15.0
-      mu: 1.0
-      sigma: 1.0
+                              # silently clamp samples to the wrong point
+    scan_size: 76  # matches construction_study's scan_size
+    statistics:
+      - name: "LRS"
+        focus: null
+      - name_template: "FTS_s{sigma}_df{df}"
+        focus_grid:
+          a: -1.0
+          b: 5.0
+          mu: 1.0
+          sigma: [0.6, 1.2, 2.4]
+          df: [5, 15, 25]
   quantile_regression:
     algorithm: "cat-gb"
-    alpha: 0.6827
+    alpha_levels:
+      - {sigma: 1, alpha: 0.6827}
+      - {sigma: 2, alpha: 0.9545}
     algorithm_kwargs: {}
   output:
     results_path: "./output/train_quantile_regression/samples.csv"
@@ -296,7 +308,7 @@ construction_study:
   histogram_fit_config: "./config_fit_histogram.yml"
   measurement: "higgs_tautau_signal_strength"
   seed: 77
-  n_toys: 100
+  n_toys: 1000
   fit_strategy: 2
   freeze_params: []
   n_jobs: -2
@@ -305,23 +317,23 @@ construction_study:
     TES: [-1.0, 0.0, 1.0]
   test_statistics:
     scan_parameter: "mu_htautau"
-    scan_range: [0.0, 10.0]  # was [0.0, 3.0] -- the old range was an
-                              # arbitrary plotting window, not mu_htautau's
-                              # real bound ([0,10] in the fit config), and
-                              # was silently truncating CI upper bounds for
-                              # mu_true approaching/past 3
-    scan_size: 101  # was 41; widened proportionally (~same point spacing)
-                     # rather than fully preserving it (~134pts) to avoid
-                     # ~3.3x-ing per-toy compute cost
-    focus:
-      a: 0.0
-      b: 3.0
-      df: 15.0
-      mu: 1.0
-      sigma: 1.0
-  qr_models:
-    lrs_path: "./output/train_quantile_regression/models/lrs_qr_model.cbm"
-    fts_path: "./output/train_quantile_regression/models/fts_qr_model.cbm"
+    scan_range: [-1.0, 5.0]  # was [0.0, 5.0] -- matches train_quantile_regression's
+                              # domain (see there): extends below the physical floor
+                              # so the scan/FTS integral aren't truncated right at
+                              # mu=0. Reported CIs are floored back to mu=0 in
+                              # _construct_ci (MU_FLOOR) -- see there for why.
+    scan_size: 76  # kept large/dense
+    statistics:
+      - name: "LRS"
+        focus: null
+      - name_template: "FTS_s{sigma}_df{df}"
+        focus_grid:
+          a: -1.0
+          b: 5.0
+          mu: 1.0
+          sigma: [0.6, 1.2, 2.4]
+          df: [5, 15, 25]
+  qr_models_dir: "./output/train_quantile_regression/models/"
   output:
     results_path: "./output/construction_study/construction_results.csv"
     summary_path: "./output/construction_study/construction_summary.csv"
