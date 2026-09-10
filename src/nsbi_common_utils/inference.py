@@ -196,9 +196,10 @@ class inference:
         self.pulls_global_fit               = None
         self.last_minuit                    = None
 
-    def perform_fit(self, 
-                    fit_strategy=2, 
-                    freeze_params=[]):
+    def perform_fit(self,
+                    fit_strategy=2,
+                    freeze_params=[],
+                    bounds=None):
         """
         Run MIGRAD and store best-fit parameter values.
 
@@ -208,6 +209,16 @@ class inference:
             Minuit strategy (0 = fast, 1 = default, 2 = robust).
         freeze_params : list[str] | None
             List of parameter names to fix during the global fit.
+        bounds : dict[str, tuple[float, float]] or None
+            Optional ``{name: (lo, hi)}`` limits applied via ``m.limits``
+            before running MIGRAD. Default ``None`` (unbounded, identical to
+            prior behavior for every existing caller) -- opt-in only, for
+            callers where an unbounded fit is known to occasionally wander
+            into a degenerate region of parameter space for particular data
+            (e.g. an unbinned NSBI likelihood evaluated near a training
+            domain boundary) and needs a hard wall to stay well-behaved.
+            Mirrors the ``bounds`` parameter :meth:`perform_profile_scan`/
+            :meth:`_scan_with_rmle` already accept for the same reason.
 
         Notes
         -----
@@ -222,9 +233,13 @@ class inference:
                     self.initial_values,
                     grad=self.model_grad,
                     name=tuple(self.list_parameters))
-        
+
         m.errordef = Minuit.LEAST_SQUARES
         strategy = fit_strategy
+
+        if bounds:
+            for name, (lo, hi) in bounds.items():
+                m.limits[name] = (lo, hi)
 
         # Freeze parameters in freeze_params list to initial values
         if len(freeze_params)>=1:

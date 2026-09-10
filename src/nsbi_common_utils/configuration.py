@@ -153,7 +153,6 @@ class ConfigManager:
             config = yaml.safe_load(file_path.read_text())
         except Exception as e:
             raise ConfigError(f"YAML parse error: {e}") from e
-        config = yaml.safe_load(file_path.read_text())
         self.validate(config)
         return config
 

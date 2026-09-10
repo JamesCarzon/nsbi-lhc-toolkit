@@ -276,7 +276,10 @@ train_quantile_regression:
                               # nullHypothesis=mu_true snaps to the nearest
                               # scan-grid point, so a mismatched range would
                               # silently clamp samples to the wrong point
-    scan_size: 76  # matches construction_study's scan_size
+    scan_size: 76  # QR training grid -- doesn't need to match construction_study's
+                    # scan_size (301): CatBoost regression predicts continuously,
+                    # so a model trained on this grid still generalizes fine to
+                    # construction_study's denser evaluation grid at inference
     statistics:
       - name: "LRS"
         focus: null
@@ -322,7 +325,11 @@ construction_study:
                               # so the scan/FTS integral aren't truncated right at
                               # mu=0. Reported CIs are floored back to mu=0 in
                               # _construct_ci (MU_FLOOR) -- see there for why.
-    scan_size: 76  # kept large/dense
+    scan_size: 301  # bumped from 76 to test whether 1sigma undercoverage is
+                     # partly a grid-resolution artifact (empirically: only
+                     # ~23% of non-covering toys were within 1 old-grid-step
+                     # of the boundary, median gap ~2.5 steps -- so a modest,
+                     # not dominant, contribution was expected)
     statistics:
       - name: "LRS"
         focus: null

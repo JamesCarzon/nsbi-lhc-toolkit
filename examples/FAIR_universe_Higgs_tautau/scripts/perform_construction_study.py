@@ -26,6 +26,7 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import csv
+import gc
 import argparse
 import logging
 import warnings
@@ -35,8 +36,10 @@ import pandas as pd
 import jax
 import matplotlib.pyplot as plt
 import mplhep as hep
-from joblib import Parallel, delayed
+from joblib.externals.loky import get_reusable_executor
+from concurrent.futures import as_completed
 from catboost import CatBoostRegressor
+from multiprocessing import Manager
 
 from nsbi_common_utils.quantile_regression import _select_n_jobs
 from toy_study import build_model, load_config, append_result_row, load_statistics_config
@@ -115,10 +118,60 @@ def load_completed(results_path):
 _worker_cache = {}
 
 
+# Bounds how many workers build their model COPY at once, so the initial
+# startup wave of n_jobs simultaneous builds doesn't transiently spike
+# memory past what n_jobs x ~2GB steady-state alone would need. Cheap
+# insurance (~15s/worker, one-time) against a multi-hour run; all n_jobs
+# workers still run at full parallelism for the actual (cheap, CPU-bound)
+# toy processing once built.
+_MAX_CONCURRENT_BUILDS = 1
+
+# The REAL cause of both the extreme slowdown and the original n_jobs=20 OOM
+# turned out not to be concurrent-build contention: it's loky's own
+# memory-leak-detection heuristic (process_executor._MAX_MEMORY_LEAK_SIZE,
+# hardcoded to 300MB) mistaking a worker's intentional, one-time ~2GB model
+# build (cached in _worker_cache and held resident on purpose for the rest
+# of that worker's life) for a leak. Confirmed empirically: worker PIDs were
+# observed climbing continuously throughout a run (LokyProcess-4 up to
+# LokyProcess-42 over 23 minutes) and "Opening config file" was logged once
+# per TOY rather than once per WORKER -- i.e. every worker was being killed
+# and replaced within a few tasks of finishing its build, forcing the
+# replacement to rebuild from scratch (losing the cache), which explains
+# both the slowdown (constant rebuild churn) and the OOM (many forced
+# rebuilds landing simultaneously under memory pressure at high n_jobs).
+# joblib.Parallel doesn't expose loky's `initializer` hook, and pre-creating
+# the reusable executor ourselves only sticks if joblib's own later call
+# would otherwise recreate it with different kwargs -- so we drive the loky
+# executor directly here instead of going through Parallel/delayed.
+# Worker-global, set once at process startup by _init_worker (loky
+# `initializer`/`initargs`) -- NOT passed as a per-task argument. Passing a
+# Manager().Semaphore() proxy as an argument to every one of hundreds of
+# submitted tasks means every task's unpickling reconstructs a fresh client
+# connection to the single-threaded Manager server process; with many
+# workers doing this hundreds of times, that IPC overhead dominates actual
+# (sub-second) toy compute time and was the real explanation for throughput
+# far below what an isolated per-toy timing test showed (~0.4s/toy) --
+# worse than the CPU load average (~1/32 cores busy) suggested was possible
+# from compute alone. Passed once per worker instead, at spawn time.
+_build_semaphore = None
+
+
+def _init_worker(build_semaphore):
+    """Runs once in each freshly spawned worker process (loky `initializer`)."""
+    global _build_semaphore
+    _build_semaphore = build_semaphore
+    import joblib.externals.loky.process_executor as _pe
+    _pe._MAX_MEMORY_LEAK_SIZE = int(4 * 1024**3)  # comfortably above the ~2GB model+QR footprint
+
+
 def _get_cached(fit_config_path, measurement, qr_models_dir, statistic_names):
     key = (fit_config_path, measurement, qr_models_dir, tuple(statistic_names))
     if key not in _worker_cache:
-        model = build_model(fit_config_path, measurement)
+        if _build_semaphore is not None:
+            with _build_semaphore:
+                model = build_model(fit_config_path, measurement)
+        else:
+            model = build_model(fit_config_path, measurement)
         qr_models = {}
         for name in statistic_names:
             qr = CatBoostRegressor()
@@ -153,6 +206,10 @@ def _construct_ci(scan_grid, nll, crit, true_value, floor=None):
     return lo, hi, hi - lo, bool(lo <= true_value <= hi)
 
 
+_TOYS_SINCE_GC = 0
+_GC_EVERY_N_TOYS = 5
+
+
 def _process_one_toy(mu_true, tes_true, toy_index, rng_seed,
                       fit_config_path, measurement, scan_param, scan_grid,
                       fit_strategy, freeze_params, statistics_cfg, alpha_levels,
@@ -162,7 +219,19 @@ def _process_one_toy(mu_true, tes_true, toy_index, rng_seed,
     across all of them -- was 2 full MIGRAD-scan passes per toy for LRS/FTS
     alone, now 1 regardless of how many statistics are configured),
     construct one confidence interval per (statistic, alpha level) pair,
-    append the result row. Runs inside a joblib worker."""
+    append the result row. Runs inside a joblib worker.
+
+    Forces a gc.collect() every _GC_EVERY_N_TOYS toys (per worker) -- a
+    16-worker run was observed to accumulate memory steadily over several
+    minutes of toy processing (not just the one-time model build) until the
+    host ran out of memory; JAX arrays/XLA buffers holding reference cycles
+    that the generational collector doesn't reliably catch on its own is
+    the leading suspect, so a periodic forced collection is cheap insurance
+    against that growth compounding across a multi-hour run. This does NOT
+    touch _worker_cache (the built model/QR models stay resident/cached as
+    normal) -- it only reclaims otherwise-unreferenced objects left over
+    from prior toys' scans."""
+    global _TOYS_SINCE_GC
     statistic_names = list(statistics_cfg)
     cached = _get_cached(fit_config_path, measurement, qr_models_dir, statistic_names)
     model = cached["model"]
@@ -193,6 +262,11 @@ def _process_one_toy(mu_true, tes_true, toy_index, rng_seed,
             row[f"{prefix}_covered"] = covered
 
     append_result_row(results_path, row, fieldnames)
+
+    _TOYS_SINCE_GC += 1
+    if _TOYS_SINCE_GC >= _GC_EVERY_N_TOYS:
+        _TOYS_SINCE_GC = 0
+        gc.collect()
 
 
 def save_boxplot(summary, mu_values, value_cols, labels, ylabel,
@@ -268,8 +342,17 @@ def main():
     plots_dir    = config_workflow["output"]["plots_dir"]
 
     n_jobs_config = args.n_jobs if args.n_jobs is not None else config_workflow.get("n_jobs", -2)
-    n_jobs        = _cap_n_jobs_by_memory(_select_n_jobs(n_jobs_config))
-    logger.info(f"Resolved n_jobs={n_jobs} (from config/CLI value {n_jobs_config})")
+    if args.n_jobs is not None:
+        # Explicit --n_jobs: trust the user's judgment and skip the memory
+        # safety cap -- that cap is tuned around a generic conservative
+        # per-worker estimate and can be far too cautious on a host where
+        # the real footprint is known (e.g. from watching `free -h`) to be
+        # much lower. Only the config-derived default gets auto-capped.
+        n_jobs = _select_n_jobs(n_jobs_config)
+        logger.info(f"Resolved n_jobs={n_jobs} (explicit --n_jobs={n_jobs_config}, memory cap skipped)")
+    else:
+        n_jobs = _cap_n_jobs_by_memory(_select_n_jobs(n_jobs_config))
+        logger.info(f"Resolved n_jobs={n_jobs} (from config value {n_jobs_config}, memory-capped)")
 
     grid_points = [(mu, tes) for mu in mu_grid for tes in tes_grid]
     n_total     = len(grid_points) * n_toys
@@ -299,15 +382,32 @@ def main():
     logger.info(f"{len(tasks)}/{n_total} toys to process")
 
     if tasks:
-        Parallel(n_jobs=n_jobs, backend="loky", verbose=10)(
-            delayed(_process_one_toy)(
-                mu_true, tes_true, toy_index, rng_seed,
-                fit_config_path, measurement, scan_param, scan_grid,
-                fit_strategy, freeze_params, statistics_cfg, alpha_levels,
-                qr_models_dir, results_path, fieldnames,
+        # Shared across all worker processes (not just this one) via a
+        # Manager proxy -- bounds how many build their model copy at once,
+        # independent of n_jobs itself (see _MAX_CONCURRENT_BUILDS). Passed
+        # once per worker via initargs (see _init_worker), NOT as a per-task
+        # argument -- see _build_semaphore's docstring for why that matters.
+        with Manager() as manager:
+            build_semaphore = manager.Semaphore(_MAX_CONCURRENT_BUILDS)
+            executor = get_reusable_executor(
+                max_workers=n_jobs, initializer=_init_worker,
+                initargs=(build_semaphore,), reuse=True,
             )
-            for mu_true, tes_true, toy_index, rng_seed in tasks
-        )
+            futures = [
+                executor.submit(
+                    _process_one_toy, mu_true, tes_true, toy_index, rng_seed,
+                    fit_config_path, measurement, scan_param, scan_grid,
+                    fit_strategy, freeze_params, statistics_cfg, alpha_levels,
+                    qr_models_dir, results_path, fieldnames,
+                )
+                for mu_true, tes_true, toy_index, rng_seed in tasks
+            ]
+            n_done = 0
+            for future in as_completed(futures):
+                future.result()  # re-raise any worker exception
+                n_done += 1
+                if n_done % 10 == 0 or n_done == len(futures):
+                    logger.info(f"Completed {n_done}/{len(futures)} toys")
 
     logger.info("All toys complete. Aggregating summary statistics.")
     df = pd.read_csv(results_path)

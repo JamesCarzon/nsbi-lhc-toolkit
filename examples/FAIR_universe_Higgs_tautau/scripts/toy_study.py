@@ -108,12 +108,24 @@ def load_completed_toys(results_path):
 
 
 def append_result_row(results_path, row, fieldnames):
-    write_header = not os.path.exists(results_path)
+    """Append one row to results_path, creating it (with header) if needed.
+    The header write uses exclusive-create (O_CREAT|O_EXCL, atomic at the OS
+    level) so that when multiple worker processes race to write the very
+    first row of a fresh file, only one of them actually writes the header
+    -- the rest see FileExistsError and just append their row. (A plain
+    `not os.path.exists(...)` check has a real race here: with N workers
+    all finishing their first task around the same moment on an empty
+    file, more than one can see "doesn't exist yet" and each write its own
+    header, corrupting the file with a header row buried mid-file.)"""
     os.makedirs(os.path.dirname(results_path), exist_ok=True)
+    if not os.path.exists(results_path):
+        try:
+            with open(results_path, "x", newline="") as f:
+                csv.DictWriter(f, fieldnames=fieldnames).writeheader()
+        except FileExistsError:
+            pass  # another worker won the race and already created it
     with open(results_path, "a", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
-        if write_header:
-            writer.writeheader()
         writer.writerow(row)
         f.flush()
         os.fsync(f.fileno())

@@ -14,7 +14,7 @@ Samples:
       Tree              : tree_ztautau
       SamplePath        : ./saved_datasets/dataset_nominal.root
       Weight            : weights
-      UseAsReference    : False
+      UseAsReference    : True
       UseAsBasis        : True
 
     - Name              : ttbar

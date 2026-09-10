@@ -120,15 +120,26 @@ def load_completed_samples(results_path):
 
 def append_result_row(results_path, row, fieldnames):
     """Append one row to results_path, creating it (with header) if needed.
-    Safe across concurrent processes: each call opens its own fresh handle in
-    append mode, and a single-line CSV row is well under the OS's atomic-write
-    threshold, so concurrent workers' writes don't interleave/corrupt."""
-    write_header = not os.path.exists(results_path)
+    The header write uses exclusive-create (O_CREAT|O_EXCL, atomic at the OS
+    level) so that when multiple worker processes race to write the very
+    first row of a fresh file, only one of them actually writes the header
+    -- the rest see FileExistsError and just append their row. (A plain
+    `not os.path.exists(...)` check has a real race here: with N workers
+    all finishing their first task around the same moment on an empty
+    file, more than one can see "doesn't exist yet" and each write its own
+    header, corrupting the file with a header row buried mid-file.) Once
+    the file exists, a single-line CSV row append is well under the OS's
+    atomic-write threshold, so concurrent workers' row writes don't
+    interleave/corrupt each other."""
     os.makedirs(os.path.dirname(results_path), exist_ok=True)
+    if not os.path.exists(results_path):
+        try:
+            with open(results_path, "x", newline="") as f:
+                csv.DictWriter(f, fieldnames=fieldnames).writeheader()
+        except FileExistsError:
+            pass  # another worker won the race and already created it
     with open(results_path, "a", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
-        if write_header:
-            writer.writeheader()
         writer.writerow(row)
         f.flush()
         os.fsync(f.fileno())
@@ -182,19 +193,23 @@ def _get_cached_model(fit_config_path, measurement):
 
 
 # A single, isolated build_model() call for the histogram model peaks at
-# ~2.1GB RSS (workspace I/O + full per-event dataset load) -- but under
-# CONCURRENT load (many workers building at once) real peak memory per
-# worker was measured empirically to be substantially higher (likely
-# reduced page-cache efficiency / allocator overhead under contention: 4
-# concurrent builds succeeded, 6 concurrent builds mostly OOM'd on this
-# machine's ~50GB available RAM). Since each worker process independently
-# builds its own copy (see _get_cached_model), peak memory for the sampling
-# stage scales as roughly n_jobs * this figure, NOT with n_samples -- with
-# enough workers this can exceed system RAM even though each individual
-# sample's compute is cheap. This value is deliberately conservative based
-# on that empirical test; if OOMs still occur, raise it further (or lower
-# _MEM_SAFETY_FRACTION) for your machine.
-_EST_MEM_PER_WORKER_BYTES = 6.0 * 1024**3
+# ~2.0GB RSS, measured directly with `/usr/bin/time -v` -- and this is also
+# what a *finished* worker sits at steady-state (confirmed by inspecting
+# orphaned LokyProcess workers left over from a past crashed run: ~2.1-2.3GB
+# RSS each). Since each worker process independently builds its own copy
+# (see _get_cached_model) and then holds that model resident for the rest
+# of the run, steady-state memory scales as roughly n_jobs * this figure --
+# with enough workers, the *sum* of everyone's resident model can exceed
+# system RAM even though no single build is expensive. (An earlier version
+# of this constant was set to 6GB based on a since-revised read of a
+# concurrent-build OOM; the actual mechanism is workers accumulating
+# resident memory as they each finish building, not a transient spike
+# during simultaneous building -- see the build-serialization semaphore in
+# perform_construction_study.py for that separate, transient-spike
+# mitigation.) 3GB adds a margin over the measured ~2GB for the transient
+# cost during a worker's own build; if OOMs still occur, raise it further
+# (or lower _MEM_SAFETY_FRACTION) for your machine.
+_EST_MEM_PER_WORKER_BYTES = 3.0 * 1024**3
 _MEM_SAFETY_FRACTION = 0.6  # use at most this fraction of currently available RAM
 
 
@@ -376,7 +391,14 @@ def main():
     seed          = args.seed if args.seed is not None else config_workflow["seed"]
     n_samples     = args.n_samples if args.n_samples is not None else config_workflow["n_samples"]
     n_jobs_config = args.n_jobs if args.n_jobs is not None else config_workflow.get("n_jobs", -2)
-    n_jobs        = _cap_n_jobs_by_memory(_select_n_jobs(n_jobs_config))
+    if args.n_jobs is not None:
+        # Explicit --n_jobs: trust the user's judgment and skip the memory
+        # safety cap -- see perform_construction_study.py's identical logic
+        # for the full reasoning. Only the config-derived default gets
+        # auto-capped.
+        n_jobs = _select_n_jobs(n_jobs_config)
+    else:
+        n_jobs = _cap_n_jobs_by_memory(_select_n_jobs(n_jobs_config))
     fit_strategy  = config_workflow.get("fit_strategy", 2)
     freeze_params = config_workflow.get("freeze_params", [])
     measurement   = config_workflow["measurement"]
@@ -400,7 +422,8 @@ def main():
     models_dir   = config_workflow["output"]["models_dir"]
     plots_dir    = config_workflow["output"]["plots_dir"]
 
-    logger.info(f"Resolved n_jobs={n_jobs} (from config/CLI value {n_jobs_config})")
+    cap_note = "memory cap skipped (explicit --n_jobs)" if args.n_jobs is not None else "memory-capped"
+    logger.info(f"Resolved n_jobs={n_jobs} (from config/CLI value {n_jobs_config}, {cap_note})")
     logger.info(f"{len(statistics_cfg)} named statistics configured: {list(statistics_cfg)}")
 
     # --- (i)-(iv): draw (mu, TES), throw a toy per draw, evaluate every

@@ -94,6 +94,21 @@ class sbi_parametric_model:
         
         self.weight_arrays_unbinned                     = self._get_asimov_weights_array()
 
+        # Immutable copy of the ORIGINAL nominal MC pool weights, taken
+        # before self.weight_arrays_unbinned can ever be overwritten by
+        # set_observed_data(). throw_toy's bootstrap resampling must always
+        # draw from this fixed pool -- self.weight_arrays_unbinned is really
+        # "the CURRENT observed data" (mutated on every set_observed_data
+        # call, e.g. to a previous toy's sparse, mostly-zero realization),
+        # not the pool to resample from. Using the mutable attribute there
+        # was a real bug: repeated throw_toy -> set_observed_data cycles on
+        # the same model instance (exactly what toy_study.py's loop does)
+        # would silently bootstrap each new toy from the PREVIOUS toy's
+        # already-depleted weights instead of the original dense pool,
+        # degrading toward a degenerate handful of surviving pool points
+        # over many iterations.
+        self._nominal_pool_weights_unbinned             = np.array(self.weight_arrays_unbinned)
+
         self._finalize_to_device()
 
         self.expected_hist                              = self._get_expected_hist(param_vec = self.initial_parameter_values)
@@ -101,7 +116,18 @@ class sbi_parametric_model:
 
         # Stack per-process dicts into arrays for vectorized NLL
         self._build_stacked_data()
-        self._jit_nll, self._jit_val_and_grad           = self._build_jit_functions()
+        self._jit_nll, self._jit_val_and_grad, self._jit_dnu_dx = self._build_jit_functions()
+
+        # Cached once: the ratio-based per-pool-point intensity dnu_dx(x_i)
+        # at the nominal parameter point, used by throw_toy to importance-
+        # reweight the fixed MC pool to an arbitrary true parameter point.
+        # Constant across toys (doesn't depend on the toy's param_vec), so
+        # computed once here rather than inside every throw_toy call. Must
+        # come after _build_jit_functions/_build_stacked_data, since
+        # _get_expected_density_unbinned uses the compiled _jit_dnu_dx and
+        # the stacked self._model_data pytree, not the per-sample dicts.
+        if self.channels_unbinned:
+            self.nominal_density_unbinned               = self._get_expected_density_unbinned(param_vec = self.initial_parameter_values)
 
     def get_model_parameters(self):
         """
@@ -219,8 +245,10 @@ class sbi_parametric_model:
         Draws independent Poisson fluctuations of the binned expected yields,
         and, for the unbinned channel(s), draws a Poisson total count and
         performs a weighted bootstrap resample (with replacement, sampling
-        probability proportional to the *nominal* per-event weight) over the
-        fixed event pool. The event pool itself (features / density ratios in
+        probability proportional to the per-event weight, importance-
+        reweighted from nominal to the true ``param_vec`` via the trained
+        density ratios — see the Notes below) over the fixed event pool. The
+        event pool itself (features / density ratios in
         ``self.ratios_array_dict``) is never modified — only the multiplicity
         ("weight") assigned to each pool event changes, since those events
         cannot be added or removed after model construction.
@@ -248,12 +276,30 @@ class sbi_parametric_model:
 
         Notes
         -----
-        The unbinned bootstrap sampling probabilities are fixed at the nominal
-        per-event pool composition, not re-derived from ``param_vec`` — only
-        the total rate and binned yields are evaluated at the true point. This
-        is an approximation appropriate for modest deviations from nominal
-        (the fixed pool of events / density ratios cannot itself be resampled
-        from a shifted density).
+        The unbinned bootstrap sampling probabilities are importance-
+        reweighted from the nominal per-event pool composition to the true
+        ``param_vec`` via ``dnu_dx(x_i; param_vec) / dnu_dx(x_i; nominal)``
+        (:meth:`_get_expected_density_unbinned`), multiplied onto the
+        original per-event MC weights. This is the standard
+        sampling-importance-resampling (SIR) correction: MC event weights
+        already encode ``target_nominal(x_i) / pool_generation_density(x_i)``
+        by construction, so multiplying by the ratio-based
+        ``target_param_vec(x_i) / target_nominal(x_i)`` gives
+        ``target_param_vec(x_i) / pool_generation_density(x_i)`` — a valid
+        (density-ratio-ergo-approximate, not exact, since the ratios are
+        trained/learned quantities) importance weight for the true point,
+        without needing to resample new event *locations* from the fixed
+        pool. Dividing by the (cached, nominal) density rather than using
+        ``dnu_dx(x_i; param_vec)`` directly is deliberate: it cancels most of
+        the ratio estimator's shared approximation error at the nominal
+        point, so deviations from nominal are driven by the *change* in the
+        trained ratio rather than its absolute (noisier) value. Only the
+        total count (Poisson at the true expected rate) and binned yields
+        are otherwise evaluated at the true point, as before. Earlier
+        versions of this method used the raw nominal per-event weight
+        directly regardless of ``param_vec`` — correct only for parameter
+        points very close to nominal; this reweighting removes that
+        restriction (still subject to the trained ratios' own accuracy).
         """
         param_vec = jnp.asarray(param_vec)
 
@@ -262,16 +308,38 @@ class sbi_parametric_model:
 
         mu_rate_per_channel = np.asarray(self._get_expected_rate_unbinned(param_vec))
         boundaries          = self._get_unbinned_channel_boundaries()
-        original_weights    = np.asarray(self.weight_arrays_unbinned)
+        # ALWAYS the original nominal pool, never self.weight_arrays_unbinned
+        # (which is the CURRENT observed data, mutated by set_observed_data)
+        # -- see the __init__ comment on self._nominal_pool_weights_unbinned.
+        original_weights    = np.asarray(self._nominal_pool_weights_unbinned)
 
         toy_weights = np.zeros_like(original_weights)
         toy_rate    = np.zeros_like(mu_rate_per_channel)
+
+        if boundaries:
+            target_density  = np.asarray(self._get_expected_density_unbinned(param_vec))
+            nominal_density = np.asarray(self.nominal_density_unbinned)
+            # Guard against a non-positive nominal/target density (e.g. a
+            # NormPlusShape interpolation artifact -- see the shape-morphing
+            # discussion in the calling example's docs) by treating such
+            # pool points as carrying no importance-reweighting information
+            # (ratio 1, i.e. fall back to the nominal weight for that point)
+            # rather than propagating a negative/inf/nan sampling probability.
+            safe_nominal   = np.where(nominal_density > 0, nominal_density, 1.0)
+            importance_ratio = np.where(
+                (nominal_density > 0) & (target_density > 0),
+                target_density / safe_nominal,
+                1.0,
+            )
+            reweighted_weights = original_weights * importance_ratio
+        else:
+            reweighted_weights = original_weights
 
         for c, (start, end) in enumerate(boundaries):
             n_toy = int(rng.poisson(mu_rate_per_channel[c]))
             toy_rate[c] = n_toy
 
-            w_channel = original_weights[start:end]
+            w_channel = reweighted_weights[start:end]
             w_sum     = w_channel.sum()
             if n_toy == 0 or w_sum <= 0:
                 continue
@@ -330,6 +398,27 @@ class sbi_parametric_model:
                 hist_vars_unbinned[process] = jnp.ones_like( self.unbinned_total_dict[process] )
 
         return self._calculate_parameterized_yields(self.unbinned_total_dict, hist_vars_unbinned, norm_modifiers)
+
+    def _get_expected_density_unbinned(self, param_vec):
+        """
+        Per-pool-point expected intensity ``dnu_dx(x_i; param_vec)`` in the
+        unbinned channels -- the same ratio-based quantity :meth:`model`'s
+        per-event likelihood term uses internally. Delegates to the
+        pre-compiled ``self._jit_dnu_dx`` (built in :meth:`_build_jit_functions`,
+        same stacked-pytree pattern as ``self._jit_nll``) rather than looping
+        over the per-sample dicts eagerly -- this runs over the full unbinned
+        pool array (potentially very large) on every call from
+        :meth:`throw_toy`, so it must be one fused/compiled computation, not
+        ~10 separate eager ops (confirmed to matter: eager-mode looping here
+        made toy throwing ~seconds-per-toy on GPU instead of milliseconds).
+
+        Not itself an importance weight -- see :meth:`throw_toy`, which
+        divides this (evaluated at the toy's true ``param_vec``) by the same
+        quantity evaluated at the nominal parameter point to get a
+        pool-density-corrected reweighting factor.
+        """
+        param_vec = jnp.asarray(param_vec)
+        return self._jit_dnu_dx(param_vec, self._model_data)
 
     def _make_map_index_norm(self):
         """
@@ -763,10 +852,45 @@ class sbi_parametric_model:
                     - 2.0 * jnp.sum(data['weights'] * llr_pe, axis=0)
                     + llr_constraints)
 
+        def _dnu_dx_pure(param_vec, data):
+            """Per-pool-point unbinned intensity dnu_dx(x_i; param_vec) --
+            identical computation to _nll_pure's per-event term above, minus
+            everything else, so throw_toy's importance reweighting
+            (_get_expected_density_unbinned) runs as ONE compiled/fused XLA
+            computation instead of ~10 separate eager ops over the full
+            (potentially very large) unbinned pool array on every toy."""
+            param_syst = param_vec[num_unc:]
+
+            norm_mods = jnp.prod(
+                jnp.where(data['norm_matrix'], param_vec[None, :], 1.0), axis=1
+            )
+
+            if has_syst:
+                hist_vars_unbinned = _batched_var(param_syst,
+                                           data['tot_up_unbinned'],
+                                           data['tot_dn_unbinned'])
+                ratio_vars  = _batched_var(param_syst,
+                                           data['var_up_unbinned'],
+                                           data['var_dn_unbinned'])
+            else:
+                hist_vars_unbinned = jnp.ones_like(data['unbinned_total'])
+                ratio_vars  = jnp.ones_like(data['ratios'])
+
+            dnu_dx = jnp.sum(
+                norm_mods[:, None]
+                * hist_vars_unbinned
+                * data['unbinned_total']
+                * data['ratios']
+                * ratio_vars,
+                axis=0
+            )
+            return dnu_dx
+
         jit_nll          = jax.jit(_nll_pure)
         jit_val_and_grad = jax.jit(jax.value_and_grad(_nll_pure, argnums=0))
+        jit_dnu_dx       = jax.jit(_dnu_dx_pure)
 
-        return jit_nll, jit_val_and_grad
+        return jit_nll, jit_val_and_grad, jit_dnu_dx
 
     def _index_of_modifiers(self,
                           channel_name: str,
