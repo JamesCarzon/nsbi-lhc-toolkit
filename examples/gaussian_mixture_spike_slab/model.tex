@@ -1,0 +1,32 @@
+\subsection{Gaussian mixture model -- 1D "spike-and-slab" variant}\label{sec:gaussian_mixture_spike_slab}
+Signal ("pos") and background ("neg") are both 1D Gaussians with DIFFERENT
+means and DIFFERENT scales. Only background's mean depends on the
+nuisance parameter $\nu$ (an additive shift); signal is fixed. The
+event-level likelihood is
+\begin{equation*}
+    p(x; \mu, \nu) \propto \left(\frac{\mu}{20} \right) \mathcal{N}\left(x; 1, 1^2\right) + \mathcal{N}\left(x; 2+\nu, 5^2\right).
+\end{equation*}
+At $\mu=1$, $\nu=0$: 50 signal events and 1000 background events (matching
+the $\mu/20 : 1$ weight ratio). This keeps the signal/background density
+ratio globally bounded, since signal's variance (1) is far smaller than
+background's (25) -- the log-ratio's quadratic form in $x$ has a strictly
+negative coefficient regardless of $\nu$ (which only shifts the linear/mean
+term, not the quadratic curvature). Verified numerically:
+$R_{\max}(\nu) = \max_x[p_{sig}(x)/p_{bkg}(x;\nu)]$ is minimized at
+$\nu=-1$ ($R_{\max}=5.0$, where the two means coincide) and stays below
+the safe threshold of 20 (needed to keep $\mu=-1$ valid everywhere) for
+$\nu \in [-9.16, 7.16]$ -- see KNOWN\_ISSUES.md for the full derivation.
+This is what makes it safe to extend $\mu$'s fit/calibration domain to
+$[-1, 10]$ (reported intervals still floored to the physical $[0, 10]$) to
+smooth the boundary-driven coverage distortion a hard-bounded profile
+likelihood otherwise exhibits near $\mu=0$.
+
+The full likelihood is
+\begin{equation*}
+    p(\D; \mu, \nu) = \prod_{x\in\D} p(x; \mu, \nu)
+\end{equation*}
+where $\vert\D\vert=K$ fluctuates around $1050$ (an extended, Poisson-count
+likelihood, not a literal fixed-$K$ formulation -- see KNOWN\_ISSUES.md).
+The physical parameter space is $\Theta=[0, 10]\times[-0.5, 0.5]$ for $\nu$
+(Up/Dn systematic templates at $\nu = \pm 0.5$); the fit/calibration
+domain for $\mu$ is extended to $[-1, 10]$.

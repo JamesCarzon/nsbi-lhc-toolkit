@@ -1,0 +1,20 @@
+\subsection{Gaussian mixture model -- 2D}\label{sec:gaussian_mixture}
+The event-level likelihood is
+\begin{equation*}
+    p(X; \mu, \nu) \propto \left(\frac{\mu}{10^2} \right) \mathcal{N}\left(x; \begin{bmatrix}
+        \cos(\nu) \\
+        \sin(\nu)
+    \end{bmatrix}, 0.7^2 I_2\right) + \mathcal{N}\left(x; \begin{bmatrix}
+        -\cos(\nu) \\
+        -\sin(\nu)
+    \end{bmatrix}, 0.7^2 I_2\right).
+\end{equation*}
+The full likelihood is
+\begin{equation*}
+    p(\D; \mu, \nu) = \prod_{x\in\D} p(x; \mu, \nu)
+\end{equation*}
+where $\vert\D\vert=K$ is fixed at $1{,}000$. See Figure~\ref{fig:gmm2d_likelihood}. The parameter space is $\Theta=[0, 10]\times[0, \pi/2]$. The focus functions used are from a two-parameter sub-family of the student $t$ distribution, truncated to $[0, 10]$,
+\begin{align*}
+    f^{narrow}(\mu)~\propto~\mathbb{I}\{\mu\in[0, 10]\} t(\mu; 1.0, w^2=1.0, \text{df}=30.0) \\
+    f^{wide}(\mu)~\propto~\mathbb{I}\{\mu\in[0, 10]\} t(\mu; 1.0, w^2=2.0, \text{df}=30.0).
+\end{align*}

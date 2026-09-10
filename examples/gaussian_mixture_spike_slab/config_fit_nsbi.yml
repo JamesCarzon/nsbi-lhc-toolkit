@@ -1,0 +1,127 @@
+General:
+      Measurement    :
+              Name : gaussian_mixture_signal_strength
+              ParametersToFit  :
+                              - mu
+                              - nu_pull
+              POI  : mu
+
+# "pos"/"neg" are the two mixture components from model.tex (1D
+# spike-and-slab variant -- DIFFERENT mean AND scale; only "neg" depends on nu):
+#   p(x; mu, nu) propto (mu/20) * N(x; 1, 1^2)
+#                      +          N(x; 2+nu, 5^2)
+# "pos"'s raw (pre-NormFactor) weight sums to 50 and "neg"'s to 1000, so that
+# NormFactor `mu` (applied multiplicatively, Nominal=1) reproduces exactly
+# mu/20 : 1 -- see scripts/simulate_gmm.py.
+Samples:
+    - Name              : pos
+      Tree              : tree_pos
+      SamplePath        : ./saved_datasets/dataset_nominal.root
+      Weight            : weights
+      UseAsReference    : False
+      UseAsBasis        : True
+
+    - Name              : neg
+      Tree              : tree_neg
+      SamplePath        : ./saved_datasets/dataset_nominal.root
+      Weight            : weights
+      UseAsReference    : True
+      UseAsBasis        : True
+
+NormFactors:
+  - Name: "mu"
+    Samples: "pos"
+    Nominal: 1
+    Bounds: [0, 10]   # matches model.tex's PHYSICAL Theta domain for mu.
+                       # The actual fit/calibration domain used by the pipeline
+                       # scripts is wider ([-1, 10], via each script's own
+                       # NSBI_BOUNDS -- this YAML field isn't itself consulted
+                       # by perform_fit's Migrad bounds) -- see KNOWN_ISSUES.md
+                       # for why extending below this physical floor is safe
+                       # for this spike-and-slab design.
+
+# Single shape systematic "nu_pull": an additive shift on BACKGROUND's mean
+# x1-coordinate only ("pos"/signal has no nu-dependence at all -- fixed
+# mean/covariance). "pos" is still listed in Samples below and has its own
+# Up/Dn NRE trainings: WorkspaceBuilder/sbi_parametric_model requires every
+# sample in a region to have a modifier for every declared systematic (no
+# supported way to exclude one) -- harmless here since "pos"'s nu_up/nu_dn
+# datasets are statistically identical to nominal by construction, so its
+# trained systematic ratio is just the identity. This is the
+# ACTUAL FIT PARAMETER, and it is NOT the physical nu directly -- it's a
+# dimensionless "number of template-widths from nominal" pull (0=nominal,
+# +-1 = the Up/Dn templates below), exactly like Higgs's TES/JES convention.
+# With NU0=0/NU_DELTA=0.5, nu_pull = nu/0.5 (a simple rescaling, not the
+# identity). This matters because sbi_parametric_model's NLL hardwires a
+# Gaussian(0,1) penalty on every NormPlusShape parameter; fitting a raw
+# physical parameter whose nominal value isn't 0 would bias every fit
+# toward the wrong point -- found and documented in the parent example's
+# KNOWN_ISSUES.md. Physical nu = nu0 + nu_pull*NU_DELTA (see
+# scripts/gmm_analytic.py's nu_from_pull/pull_from_nu).
+#
+# Templates at nu = +-0.5 (see config.pipeline.yaml's nu priors/grid, and
+# KNOWN_ISSUES.md's R_max(nu) derivation -- the safe range for mu=-1 is
+# [-9.16, 7.16], comfortably covering +-0.5). Validate with
+# scripts/validate_nre_against_analytic.py before trusting fit results away
+# from nu0 -- the parent example's KNOWN_ISSUES.md documents a real
+# NormPlusShape interpolation NaN failure mode when templates are placed
+# too far from nominal; not yet re-verified for this geometry.
+Systematics:
+    -   Name                : nu_pull
+        Type                : NormPlusShape
+        Nominal             : 0   # nu_pull=0 is nominal (nu=0, background mean (2,0))
+        Samples             :
+              - pos
+              - neg
+        Up                  :
+            -   SampleName        : pos
+                Path              : ./saved_datasets/dataset_nu_up.root
+                Tree              : tree_pos
+                Weight            : weights
+            -   SampleName        : neg
+                Path              : ./saved_datasets/dataset_nu_up.root
+                Tree              : tree_neg
+                Weight            : weights
+        Dn                  :
+            -   SampleName        : pos
+                Path              : ./saved_datasets/dataset_nu_dn.root
+                Tree              : tree_pos
+                Weight            : weights
+            -   SampleName        : neg
+                Path              : ./saved_datasets/dataset_nu_dn.root
+                Tree              : tree_neg
+                Weight            : weights
+
+TrainingFeatures:
+    - x1
+
+TrainingFeaturesToStandardize: []   # coordinates are already O(1) by construction
+
+Regions:
+-   Name            : SR
+    Filter          : "x1 == x1"   # no-op filter (always true) -- single region, no CR/preselection needed
+    Type            : unbinned
+    Variable        : null
+    Binning         : null
+    AsimovWeights   : ./saved_datasets/asimov_weights.npy
+    TrainedModels:
+        - SampleName    : pos
+          Nominal   :
+               Models  : ./saved_datasets/output_training_nominal/output_model_params_pos/
+               Ratios  : ./saved_datasets/output_training_nominal/output_ratios_pos/ratio_pos.npy
+          Systematics    :
+             - SystName: nu_pull
+               ModelsUp: ./saved_datasets/output_training_systematics/output_model_params_pos_nu_pull_Up/
+               ModelsDn: ./saved_datasets/output_training_systematics/output_model_params_pos_nu_pull_Dn/
+               RatiosUp: ./saved_datasets/output_training_systematics/output_ratios_pos_nu_pull_Up/ratio_pos.npy
+               RatiosDn: ./saved_datasets/output_training_systematics/output_ratios_pos_nu_pull_Dn/ratio_pos.npy
+        - SampleName    : neg
+          Nominal       :
+                Models  : ./saved_datasets/output_training_nominal/output_model_params_neg/
+                Ratios  : ./saved_datasets/output_training_nominal/output_ratios_neg/ratio_neg.npy
+          Systematics    :
+            - SystName: nu_pull
+              ModelsUp: ./saved_datasets/output_training_systematics/output_model_params_neg_nu_pull_Up/
+              ModelsDn: ./saved_datasets/output_training_systematics/output_model_params_neg_nu_pull_Dn/
+              RatiosUp: ./saved_datasets/output_training_systematics/output_ratios_neg_nu_pull_Up/ratio_neg.npy
+              RatiosDn: ./saved_datasets/output_training_systematics/output_ratios_neg_nu_pull_Dn/ratio_neg.npy

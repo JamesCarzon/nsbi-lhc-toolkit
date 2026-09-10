@@ -219,3 +219,4 @@ docs/_build/
 *.cbm
 catboost_info/
 data
+*saved_datasets_archive*/

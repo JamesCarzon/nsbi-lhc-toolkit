@@ -1,0 +1,106 @@
+General:
+      Measurement    :
+              Name : gaussian_mixture_signal_strength
+              ParametersToFit  :
+                              - mu
+                              - nu_pull
+              POI  : mu
+
+Samples:
+    - Name              : pos
+      Tree              : tree_pos
+      SamplePath        : ./saved_datasets/dataset_nominal.root
+      Weight            : weights
+      UseAsReference    : False
+      UseAsBasis        : True
+
+    - Name              : neg
+      Tree              : tree_neg
+      SamplePath        : ./saved_datasets/dataset_nominal.root
+      Weight            : weights
+      UseAsReference    : True
+      UseAsBasis        : True
+
+NormFactors:
+  - Name: "mu"
+    Samples: "pos"
+    Nominal: 1
+    Bounds: [0, 10]
+
+# "nu_pull" is the fit parameter (0=nominal, +-1=Up/Dn templates), NOT the
+# physical additive shift nu directly -- see config_fit_nsbi.yml's
+# Systematics comment for why fitting raw physical nu directly would bias
+# every fit toward nu=0 via sbi_parametric_model's hardwired Gaussian(0,1)
+# penalty on NormPlusShape parameters.
+#
+# "pos" (signal) is included here even though it has NO nu-dependence at
+# all in this geometry (fixed mean/covariance -- see gmm_analytic.py):
+# WorkspaceBuilder/sbi_parametric_model requires every sample in a region to
+# have a modifier for every declared systematic (confirmed: omitting "pos"
+# from Samples crashes `_get_systematic_data` with a None modifier index) --
+# there's no supported way to exclude one sample from a systematic. This is
+# harmless: "pos"'s nu_up/nu_dn datasets are already statistically identical
+# to nominal (simulate_gmm.py samples "pos" the same way regardless of which
+# nu is passed), so its trained/templated variation is just the identity.
+Systematics:
+    -   Name                : nu_pull
+        Type                : NormPlusShape
+        Nominal             : 0   # nu_pull=0 is nominal (nu=0, background mean 2) -- Up/Dn templated at nu0 +- 0.5
+        Samples             :
+              - pos
+              - neg
+        Up                  :
+            -   SampleName        : pos
+                Path              : ./saved_datasets/dataset_nu_up.root
+                Tree              : tree_pos
+                Weight            : weights
+            -   SampleName        : neg
+                Path              : ./saved_datasets/dataset_nu_up.root
+                Tree              : tree_neg
+                Weight            : weights
+        Dn                  :
+            -   SampleName        : pos
+                Path              : ./saved_datasets/dataset_nu_dn.root
+                Tree              : tree_pos
+                Weight            : weights
+            -   SampleName        : neg
+                Path              : ./saved_datasets/dataset_nu_dn.root
+                Tree              : tree_neg
+                Weight            : weights
+
+# Binned baseline: a single SR region, binned DIRECTLY on x1 -- this design
+# has only one observable, so no derived projection is needed (unlike the
+# 2D version of this variant, x1 itself is already the full/sufficient
+# statistic).
+#
+# Filter/binning chosen empirically against this variant's actual simulated
+# data (500k events/sample/variation), aiming for a regular (uniform-width),
+# modest bin count with healthy per-bin statistics rather than chasing
+# background's very broad tail (std=5, so its distribution extends far
+# beyond where signal has any support at all -- signal's density is
+# effectively zero past ~|x1|~6, so any bin edge placed further out risks
+# an exact-zero bin for "pos", which breaks WorkspaceBuilder's
+# NormPlusShape bin-by-bin ratio just as much as an empty "neg" bin would).
+# Filter defines the SR as -3 < x1 < 5 (a legitimate preselection-style cut,
+# not an accidental data loss -- matches Higgs's own use of Filter to define
+# its regions), 8 regular bins of width 1. Verified non-empty bins for BOTH
+# samples across nominal/nu_up/nu_dn at this range, with comfortable margin
+# (min counts ~600+ for "pos", ~24000+ for "neg" out of 500k raw events);
+# signal loses ~0.006% of its mass to the cut, background yield within the
+# SR reflects the filter by design (~43-44% of its raw simulated mass falls
+# outside -3,5 and is excluded).
+Regions:
+-   Name: SR
+    Filter: "(x1 > -3) & (x1 < 5)"
+    Variable: x1
+    Type: binned
+    Binning:
+        - -3.0
+        - -2.0
+        - -1.0
+        - 0.0
+        - 1.0
+        - 2.0
+        - 3.0
+        - 4.0
+        - 5.0
