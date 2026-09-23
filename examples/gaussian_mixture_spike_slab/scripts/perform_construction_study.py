@@ -392,12 +392,39 @@ def main():
         for lvl in alpha_levels:
             prefix = f"{name}_{lvl['sigma']}sigma"
             agg_kwargs[f"{prefix}_avg_length"] = (f"{prefix}_length", "mean")
+            agg_kwargs[f"{prefix}_length_q25"] = (f"{prefix}_length", lambda x: x.quantile(0.25))
+            agg_kwargs[f"{prefix}_length_q50"] = (f"{prefix}_length", "median")
+            agg_kwargs[f"{prefix}_length_q75"] = (f"{prefix}_length", lambda x: x.quantile(0.75))
             agg_kwargs[f"{prefix}_coverage"] = (f"{prefix}_covered", "mean")
             agg_kwargs[f"{prefix}_nan_rate"] = (f"{prefix}_lower", lambda x: x.isna().mean())
     summary = df.groupby(["mu_true", "nu_true"]).agg(n_toys=("toy_index", "count"), **agg_kwargs).reset_index()
     os.makedirs(os.path.dirname(summary_path), exist_ok=True)
     summary.to_csv(summary_path, index=False)
     logger.info(f"Saved summary: {summary_path}")
+
+    # Paired per-toy length ratio FTS / LRS (both evaluated on the same toy),
+    # summarized by quartiles across toys. The LRS denominator is floored at
+    # the scan-grid spacing -- its resolution -- so empty or single-point LRS
+    # intervals (length 0) don't blow up the ratio.
+    fts_names = [name for name in statistic_names if name != "LRS"]
+    keys = ["mu_true", "nu_true"]
+    paired_summary_path = _suffix_nsbi(config_workflow["output"].get(
+        "paired_summary_path",
+        os.path.join(os.path.dirname(config_workflow["output"]["summary_path"]), "paired_construction_summary.csv"),
+    ))
+    grid_step = scan_grid[1] - scan_grid[0]
+    ratio_cols = {}
+    for lvl in alpha_levels:
+        sigma = lvl["sigma"]
+        lrs_length = df[f"LRS_{sigma}sigma_length"].clip(lower=grid_step)
+        for fts_name in fts_names:
+            ratio_cols[f"{fts_name}_{sigma}sigma_ratio"] = df[f"{fts_name}_{sigma}sigma_length"] / lrs_length
+    ratios = pd.concat([df[keys], pd.DataFrame(ratio_cols)], axis=1)
+    quartiles = ratios.groupby(keys).quantile([0.25, 0.5, 0.75]).unstack()
+    quartiles.columns = [f"{col}_q{int(round(p * 100))}" for col, p in quartiles.columns]
+    paired = summary[keys + ["n_toys"]].merge(quartiles.reset_index(), on=keys)
+    paired.to_csv(paired_summary_path, index=False)
+    logger.info(f"Saved paired summary: {paired_summary_path}")
 
     logger.info("Generating boxplots (one length + one coverage plot per confidence level).")
     for lvl in alpha_levels:
@@ -417,7 +444,6 @@ def main():
         )
 
     logger.info("Generating paired LRS-vs-each-FTS-variant boxplots.")
-    fts_names = [name for name in statistic_names if name != "LRS"]
     for lvl in alpha_levels:
         sigma = lvl["sigma"]
         for fts_name in fts_names:

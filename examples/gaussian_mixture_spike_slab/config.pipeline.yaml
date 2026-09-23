@@ -274,6 +274,7 @@ construction_study:
   output:
     results_path: "./output/construction_study/construction_results.csv"
     summary_path: "./output/construction_study/construction_summary.csv"
+    paired_summary_path: "./output/construction_study/paired_construction_summary.csv"
     plots_dir: "./output/plots/construction_study"
 
 
