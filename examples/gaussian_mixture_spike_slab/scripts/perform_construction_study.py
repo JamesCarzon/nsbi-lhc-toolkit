@@ -159,7 +159,7 @@ def _raise_leak_threshold():
     _pe._MAX_MEMORY_LEAK_SIZE = int(4 * 1024**3)
 
 
-def _get_cached(fit_config_path, measurement, qr_models_dir, statistic_names, build_semaphore=None):
+def _get_cached(fit_config_path, measurement, qr_models_dir, statistic_names, alpha_levels, build_semaphore=None):
     key = (fit_config_path, measurement, qr_models_dir, tuple(statistic_names))
     if key not in _worker_cache:
         if build_semaphore is not None:
@@ -167,11 +167,15 @@ def _get_cached(fit_config_path, measurement, qr_models_dir, statistic_names, bu
                 model = build_model(fit_config_path, measurement)
         else:
             model = build_model(fit_config_path, measurement)
+        # One independent single-quantile CatBoost model per (statistic,
+        # alpha level) -- see train_quantile_regression.py's _train_one_qr
+        # docstring / KNOWN_ISSUES.md for why.
         qr_models = {}
         for name in statistic_names:
-            qr = CatBoostRegressor()
-            qr.load_model(os.path.join(qr_models_dir, f"{name}_qr_model.cbm"))
-            qr_models[name] = qr
+            for lvl in alpha_levels:
+                qr = CatBoostRegressor()
+                qr.load_model(os.path.join(qr_models_dir, f"{name}_{lvl['sigma']}sigma_qr_model.cbm"))
+                qr_models[(name, lvl['sigma'])] = qr
         _worker_cache[key] = {"model": model, "qr_models": qr_models}
     return _worker_cache[key]
 
@@ -200,7 +204,7 @@ def _process_one_toy(mu_true, nu_true, toy_index, rng_seed,
     in ONE perform_multi_profile_scan call, construct one confidence
     interval per (statistic, alpha level) pair, append the result row."""
     statistic_names = list(statistics_cfg)
-    cached = _get_cached(fit_config_path, measurement, qr_models_dir, statistic_names, build_semaphore)
+    cached = _get_cached(fit_config_path, measurement, qr_models_dir, statistic_names, alpha_levels, build_semaphore)
     model = cached["model"]
     statistics = _build_statistics(statistics_cfg)
 
@@ -223,9 +227,9 @@ def _process_one_toy(mu_true, nu_true, toy_index, rng_seed,
 
     row = {"mu_true": mu_true, "nu_true": nu_true, "toy_index": toy_index}
     for name in statistic_names:
-        crit = cached["qr_models"][name].predict(np.column_stack([scan_grid, rmle_nu_physical]))  # (n_scan, n_alpha)
-        for i, lvl in enumerate(alpha_levels):
-            lo, hi, length, covered = _construct_ci(scan_points, stat_values[name], crit[:, i], mu_true, floor=MU_FLOOR)
+        for lvl in alpha_levels:
+            crit = cached["qr_models"][(name, lvl['sigma'])].predict(np.column_stack([scan_grid, rmle_nu_physical]))  # (n_scan,)
+            lo, hi, length, covered = _construct_ci(scan_points, stat_values[name], crit, mu_true, floor=MU_FLOOR)
             prefix = f"{name}_{lvl['sigma']}sigma"
             row[f"{prefix}_lower"] = lo
             row[f"{prefix}_upper"] = hi

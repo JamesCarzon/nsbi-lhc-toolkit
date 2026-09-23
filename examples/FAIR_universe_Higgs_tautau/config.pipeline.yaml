@@ -280,16 +280,127 @@ train_quantile_regression:
                     # scan_size (301): CatBoost regression predicts continuously,
                     # so a model trained on this grid still generalizes fine to
                     # construction_study's denser evaluation grid at inference
+    # Focus-function exploration (TODO.txt): fixes each focus's actual
+    # (untruncated) Student-t std at {0.125, 0.25, 0.5, 1.0} and sweeps
+    # df in {5, 10, 20, Gaussian (df=inf)}, solving for the scale that
+    # hits each target std -- see solve_focus_scales.py, which generated
+    # this block (also prints, to stderr, how much the truncation on
+    # [a, b] actually shifts std away from these targets).
     statistics:
       - name: "LRS"
         focus: null
-      - name_template: "FTS_s{sigma}_df{df}"
-        focus_grid:
+      - name: "FTS_std0.125_df5"
+        focus:
           a: -1.0
           b: 5.0
+          df: 5.0
           mu: 1.0
-          sigma: [0.6, 1.2, 2.4]
-          df: [5, 15, 25]
+          sigma: 0.09682458365518543
+      - name: "FTS_std0.125_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.11180339887498948
+      - name: "FTS_std0.125_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.11858541225631422
+      - name: "FTS_std0.125_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 0.125
+      - name: "FTS_std0.25_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.19364916731037085
+      - name: "FTS_std0.25_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.22360679774997896
+      - name: "FTS_std0.25_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.23717082451262844
+      - name: "FTS_std0.25_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 0.25
+      - name: "FTS_std0.5_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.3872983346207417
+      - name: "FTS_std0.5_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.4472135954999579
+      - name: "FTS_std0.5_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.4743416490252569
+      - name: "FTS_std0.5_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 0.5
+      - name: "FTS_std1.0_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.7745966692414834
+      - name: "FTS_std1.0_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.8944271909999159
+      - name: "FTS_std1.0_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.9486832980505138
+      - name: "FTS_std1.0_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 1.0
   quantile_regression:
     algorithm: "cat-gb"
     alpha_levels:
@@ -330,19 +441,270 @@ construction_study:
                      # ~23% of non-covering toys were within 1 old-grid-step
                      # of the boundary, median gap ~2.5 steps -- so a modest,
                      # not dominant, contribution was expected)
+    # Focus-function exploration (TODO.txt) -- must stay in sync with
+    # train_quantile_regression's identical block above (the QR models
+    # were trained on these exact names/foci), see solve_focus_scales.py.
     statistics:
       - name: "LRS"
         focus: null
-      - name_template: "FTS_s{sigma}_df{df}"
-        focus_grid:
+      - name: "FTS_std0.125_df5"
+        focus:
           a: -1.0
           b: 5.0
+          df: 5.0
           mu: 1.0
-          sigma: [0.6, 1.2, 2.4]
-          df: [5, 15, 25]
+          sigma: 0.09682458365518543
+      - name: "FTS_std0.125_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.11180339887498948
+      - name: "FTS_std0.125_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.11858541225631422
+      - name: "FTS_std0.125_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 0.125
+      - name: "FTS_std0.25_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.19364916731037085
+      - name: "FTS_std0.25_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.22360679774997896
+      - name: "FTS_std0.25_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.23717082451262844
+      - name: "FTS_std0.25_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 0.25
+      - name: "FTS_std0.5_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.3872983346207417
+      - name: "FTS_std0.5_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.4472135954999579
+      - name: "FTS_std0.5_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.4743416490252569
+      - name: "FTS_std0.5_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 0.5
+      - name: "FTS_std1.0_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.7745966692414834
+      - name: "FTS_std1.0_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.8944271909999159
+      - name: "FTS_std1.0_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.9486832980505138
+      - name: "FTS_std1.0_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 1.0
   qr_models_dir: "./output/train_quantile_regression/models/"
   output:
     results_path: "./output/construction_study/construction_results.csv"
     summary_path: "./output/construction_study/construction_summary.csv"
     plots_dir: "./output/plots/construction_study"
+
+
+# Asymptotic-quantile accuracy vs. sample size (TODO.txt): for a sweep of
+# overall sample-size scale factors (throw_toy's `scale`, a fraction of the
+# nominal dataset size), throws toys at a grid of true (mu_htautau, TES)
+# points and compares each FTS statistic's Monte-Carlo quantile against the
+# eq.-9-style asymptotic plug-in cutoff, tracking relative MSE vs. sample
+# size for every (std, df) focus from the exploration above. See
+# study_fts_quantile_sample_size.py.
+sample_size_study:
+  histogram_fit_config: "./config_fit_histogram.yml"
+  measurement: "higgs_tautau_signal_strength"
+  seed: 314
+  n_toys: 500  # per (scale, mu_true, tes_true) cell
+  fit_strategy: 2
+  freeze_params: []
+  n_jobs: -2
+  scales: [1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1]  # descending: easiest/fastest fits first
+  grid:
+    mu_htautau: [0.0, 1.0, 2.0, 3.0]
+    TES: [-1.0, 0.0, 1.0]
+  test_statistics:
+    scan_parameter: "mu_htautau"
+    scan_range: [-1.0, 5.0]
+    scan_size: 301
+    statistics:
+      - name: "LRS"
+        focus: null
+      - name: "FTS_std0.125_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.09682458365518543
+      - name: "FTS_std0.125_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.11180339887498948
+      - name: "FTS_std0.125_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.11858541225631422
+      - name: "FTS_std0.125_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 0.125
+      - name: "FTS_std0.25_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.19364916731037085
+      - name: "FTS_std0.25_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.22360679774997896
+      - name: "FTS_std0.25_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.23717082451262844
+      - name: "FTS_std0.25_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 0.25
+      - name: "FTS_std0.5_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.3872983346207417
+      - name: "FTS_std0.5_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.4472135954999579
+      - name: "FTS_std0.5_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.4743416490252569
+      - name: "FTS_std0.5_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 0.5
+      - name: "FTS_std1.0_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.7745966692414834
+      - name: "FTS_std1.0_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.8944271909999159
+      - name: "FTS_std1.0_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.9486832980505138
+      - name: "FTS_std1.0_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 1.0
+  output:
+    results_path: "./output/sample_size_study/sample_size_results.csv"
+    plots_dir: "./output/plots/sample_size_study"
 

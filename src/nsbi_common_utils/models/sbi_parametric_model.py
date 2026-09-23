@@ -237,7 +237,8 @@ class sbi_parametric_model:
 
     def throw_toy(self,
                    param_vec: Union[np.ndarray, jnp.ndarray, list],
-                   rng: np.random.Generator) -> Dict[str, jnp.ndarray]:
+                   rng: np.random.Generator,
+                   scale: float = 1.0) -> Dict[str, jnp.ndarray]:
         """
         Generate one pseudo-experiment ("toy") realization of the observed data
         at a given true parameter point.
@@ -265,6 +266,13 @@ class sbi_parametric_model:
         rng : numpy.random.Generator
             Seeded generator used for both the Poisson draws and the
             multinomial bootstrap. Pass a distinct ``rng`` per toy.
+        scale : float, optional
+            Multiplies the binned/unbinned expected yields (i.e. an overall
+            luminosity/sample-size scale factor) before the Poisson draws,
+            leaving the physics parameters in ``param_vec`` — and everything
+            downstream (importance reweighting, bootstrap composition) —
+            unaffected. Default 1.0 reproduces the nominal sample size
+            exactly.
 
         Returns
         -------
@@ -303,10 +311,10 @@ class sbi_parametric_model:
         """
         param_vec = jnp.asarray(param_vec)
 
-        mu_binned = np.asarray(self._get_expected_hist(param_vec))
+        mu_binned = np.asarray(self._get_expected_hist(param_vec)) * scale
         toy_hist  = rng.poisson(mu_binned).astype(np.asarray(self.expected_hist).dtype)
 
-        mu_rate_per_channel = np.asarray(self._get_expected_rate_unbinned(param_vec))
+        mu_rate_per_channel = np.asarray(self._get_expected_rate_unbinned(param_vec)) * scale
         boundaries          = self._get_unbinned_channel_boundaries()
         # ALWAYS the original nominal pool, never self.weight_arrays_unbinned
         # (which is the CURRENT observed data, mutated by set_observed_data)

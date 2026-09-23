@@ -276,14 +276,21 @@ def _process_one_sample(sample_index, mu_true, nu_true, rng_seed,
     return row
 
 
-def _train_one_qr(y, parameters, qr_cfg, out_path, thread_count):
-    """Train one QR model (LRS or FTS) and save it."""
+def _train_one_qr(y, parameters, qr_cfg, alpha, out_path, thread_count):
+    """Train one single-quantile QR model (one statistic, one alpha level)
+    and save it. Each alpha level gets its own independent CatBoost model
+    (`Quantile:alpha=<alpha>` loss, since `alpha` here is always a bare
+    float) rather than one joint multi-output model per statistic --
+    CatBoost's `MultiQuantile` loss shares tree splits across every alpha
+    level passed to it, which was found to fit the less-dominant quantile
+    (1-sigma, smaller pinball-loss magnitude than 2-sigma) systematically
+    worse -- see KNOWN_ISSUES.md."""
     algorithm_kwargs = dict(qr_cfg.get("algorithm_kwargs", {}))
     if qr_cfg["algorithm"] == "cat-gb":
         algorithm_kwargs.setdefault("thread_count", thread_count)
     model = train_qr_algorithm(
         test_statistics=y, parameters=parameters,
-        algorithm=qr_cfg["algorithm"], alpha=qr_cfg["alpha"], param_dim=2,
+        algorithm=qr_cfg["algorithm"], alpha=alpha, param_dim=2,
         algorithm_kwargs=algorithm_kwargs)
     model.save_model(out_path)
     return out_path
@@ -325,15 +332,16 @@ def generate_example_plots(fit_config_path, measurement, grid_points,
     """For each (mu_true, nu_true) point on toy_study.py's grid, throw one
     illustrative example toy, compute every configured statistic's NLL scan
     plus the restricted-MLE nu curve in ONE perform_multi_profile_scan call,
-    evaluate each statistic's trained (multi-alpha) QR model along that
+    evaluate each statistic's trained per-alpha-level QR models along that
     restricted-MLE trajectory, and save one comparison plot per (grid point,
     statistic)."""
     statistics = _build_statistics(statistics_cfg)
     qr_models = {}
     for name in statistics_cfg:
-        qr = CatBoostRegressor()
-        qr.load_model(os.path.join(qr_models_dir, f"{name}_qr_model.cbm"))
-        qr_models[name] = qr
+        for lvl in alpha_levels:
+            qr = CatBoostRegressor()
+            qr.load_model(os.path.join(qr_models_dir, f"{name}_{lvl['sigma']}sigma_qr_model.cbm"))
+            qr_models[(name, lvl['sigma'])] = qr
 
     model = build_model(fit_config_path, measurement)
 
@@ -356,13 +364,13 @@ def generate_example_plots(fit_config_path, measurement, grid_points,
         # nu_true (see main()'s `parameters = df[["mu_true", "nu_true"]]`).
         rmle_nu_physical = gmm_analytic.nu_from_pull(rmle["nu_pull"])
         for name in statistics_cfg:
-            crit = qr_models[name].predict(np.column_stack([scan_grid, rmle_nu_physical]))  # shape (n_scan, n_alpha)
             scan_data = [
                 {'points': scan_grid, 'nll': stat_values[name], 'label': name, 'style': "-", 'color': "black"},
             ]
             for i, lvl in enumerate(alpha_levels):
+                crit = qr_models[(name, lvl['sigma'])].predict(np.column_stack([scan_grid, rmle_nu_physical]))  # shape (n_scan,)
                 scan_data.append({
-                    'points': scan_grid, 'nll': crit[:, i],
+                    'points': scan_grid, 'nll': crit,
                     'label': rf"{name} {lvl['sigma']}$\sigma$ (QR)", 'style': ":",
                     'color': _ALPHA_CURVE_COLORS[i % len(_ALPHA_CURVE_COLORS)],
                 })
@@ -409,7 +417,6 @@ def main():
 
     qr_cfg = config_workflow["quantile_regression"]
     alpha_levels = qr_cfg["alpha_levels"]
-    alphas = [lvl["alpha"] for lvl in alpha_levels]
 
     def _suffix_nsbi(path):
         """Auto-suffix output paths with '_nsbi' so an NSBI run never
@@ -465,17 +472,23 @@ def main():
 
     os.makedirs(models_dir, exist_ok=True)
 
-    n_stats = len(statistics_cfg)
-    inner_threads = max(1, n_jobs // n_stats)
-    qr_paths = {name: os.path.join(models_dir, f"{name}_qr_model.cbm") for name in statistics_cfg}
-    qr_cfg_multi_alpha = {**qr_cfg, "alpha": alphas}
+    # One independent single-quantile CatBoost model per (statistic, alpha
+    # level) -- see _train_one_qr's docstring / KNOWN_ISSUES.md for why this
+    # replaced one joint multi-output model per statistic.
+    n_jobs_qr = len(statistics_cfg) * len(alpha_levels)
+    inner_threads = max(1, n_jobs // n_jobs_qr)
+    qr_jobs = [
+        (name, lvl['sigma'], lvl['alpha'],
+         os.path.join(models_dir, f"{name}_{lvl['sigma']}sigma_qr_model.cbm"))
+        for name in statistics_cfg for lvl in alpha_levels
+    ]
 
-    Parallel(n_jobs=min(n_stats, n_jobs), backend="loky")(
-        delayed(_train_one_qr)(df[f"{name}_value"].to_numpy(), parameters, qr_cfg_multi_alpha, path, inner_threads)
-        for name, path in qr_paths.items()
+    Parallel(n_jobs=min(n_jobs_qr, n_jobs), backend="loky")(
+        delayed(_train_one_qr)(df[f"{name}_value"].to_numpy(), parameters, qr_cfg, alpha, path, inner_threads)
+        for name, sigma, alpha, path in qr_jobs
     )
-    for name, path in qr_paths.items():
-        logger.info(f"Saved {name} quantile regression model ({len(alphas)} alpha levels): {path}")
+    for name, sigma, alpha, path in qr_jobs:
+        logger.info(f"Saved {name} {sigma}-sigma quantile regression model: {path}")
 
     logger.info("Generating example QR-critical-value plots on toy_study's grid.")
     toy_study_grid_cfg = load_config(args.config)["toy_study"]["grid"]

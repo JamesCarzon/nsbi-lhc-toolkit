@@ -213,6 +213,7 @@ docs/_build/
 
 # Ignore generated data
 *.png
+*.pdf
 *.ckpt
 *.csv
 *.sh
