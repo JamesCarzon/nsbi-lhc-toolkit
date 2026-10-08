@@ -48,6 +48,9 @@ import yaml
 from joblib import Parallel, delayed
 
 from nsbi_common_utils.quantile_regression import train_qr_algorithm
+# Shared modules (toy_study, ...) live one level up, in scripts/.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
 from train_quantile_regression import _get_cached_model, _build_statistics, SCAN_BOUNDS
 
 import gmm_analytic

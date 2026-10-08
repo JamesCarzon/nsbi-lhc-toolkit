@@ -8,6 +8,8 @@ __all__ = [
     'inference',
     'workspace_builder',
     'models',
+    'asymptotics',
+    'cutoff_comparison',
 ]
 
 def __getattr__(name):

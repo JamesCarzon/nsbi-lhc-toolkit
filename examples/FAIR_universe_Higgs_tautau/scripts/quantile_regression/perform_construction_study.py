@@ -42,6 +42,10 @@ from catboost import CatBoostRegressor
 from multiprocessing import Manager
 
 from nsbi_common_utils.quantile_regression import _select_n_jobs
+import sys
+# Shared modules (toy_study, ...) live one level up, in scripts/.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
 from toy_study import build_model, load_config, append_result_row, load_statistics_config
 from train_quantile_regression import _cap_n_jobs_by_memory, _build_statistics
 
@@ -270,7 +274,7 @@ def _process_one_toy(mu_true, tes_true, toy_index, rng_seed,
 
 
 def save_boxplot(summary, mu_values, value_cols, labels, ylabel,
-                  plots_dir, output_name, reference_line=None, ylim=None):
+                  plots_dir, output_name, reference_line=None, ylim=None, title=None):
     """Grouped boxplot as a function of mu -- one box per (value_cols[i],
     labels[i]) series at each mu tick, boxing the spread across TES (from
     the per-(mu,tes) summary table)."""
@@ -305,12 +309,110 @@ def save_boxplot(summary, mu_values, value_cols, labels, ylabel,
     ax.legend(legend_handles, labels, fontsize=10, frameon=False, ncol=min(n_series, 5))
 
     hep.atlas.label(data=False, label="Internal", loc=0, ax=ax)
+    if title is not None:
+        ax.set_title(title, fontsize=14, pad=14)
     fig.tight_layout()
 
     out_path = os.path.join(plots_dir, output_name)
     fig.savefig(out_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
     logger.info(f"Saved plot: {out_path}")
+
+
+def summarize_and_plot(results_path, summary_path, paired_summary_path, plots_dir,
+                       statistic_names, alpha_levels, mu_grid, scan_grid):
+    """Aggregate a construction-results CSV into the per-(mu, TES) summary and paired
+    FTS/LRS length-ratio summary CSVs, and draw the length/coverage boxplots. Shared with
+    asymptotic/construction_study.py, which writes a CSV with identical columns."""
+    df = pd.read_csv(results_path)
+    agg_kwargs = {}
+    for name in statistic_names:
+        for lvl in alpha_levels:
+            prefix = f"{name}_{lvl['sigma']}sigma"
+            agg_kwargs[f"{prefix}_avg_length"] = (f"{prefix}_length", "mean")
+            agg_kwargs[f"{prefix}_length_q25"] = (f"{prefix}_length", lambda x: x.quantile(0.25))
+            agg_kwargs[f"{prefix}_length_q50"] = (f"{prefix}_length", "median")
+            agg_kwargs[f"{prefix}_length_q75"] = (f"{prefix}_length", lambda x: x.quantile(0.75))
+            agg_kwargs[f"{prefix}_coverage"]   = (f"{prefix}_covered", "mean")
+            # Fraction of toys where no scan point was accepted anywhere (the
+            # test statistic never dipped below its QR-predicted critical
+            # value) -- _construct_ci reports these as NaN lower/upper bounds,
+            # zero length, not covered. Much more common for FTS than LRS
+            # (LRS is always min-subtracted per toy, guaranteeing at least one
+            # accepted point at its own minimum; FTS's toy-specific
+            # focus-weighted denominator has no such guarantee).
+            agg_kwargs[f"{prefix}_nan_rate"] = (f"{prefix}_lower", lambda x: x.isna().mean())
+    summary = df.groupby(["mu_true", "tes_true"]).agg(n_toys=("toy_index", "count"), **agg_kwargs).reset_index()
+    os.makedirs(os.path.dirname(summary_path), exist_ok=True)
+    summary.to_csv(summary_path, index=False)
+    logger.info(f"Saved summary: {summary_path}")
+
+    # Paired per-toy length ratio FTS / LRS (both evaluated on the same toy),
+    # summarized by quartiles across toys. The LRS denominator is floored at
+    # the scan-grid spacing -- its resolution -- so empty or single-point LRS
+    # intervals (length 0) don't blow up the ratio.
+    fts_names = [name for name in statistic_names if name != "LRS"]
+    keys = ["mu_true", "tes_true"]
+    grid_step = scan_grid[1] - scan_grid[0]
+    ratio_cols = {}
+    for lvl in alpha_levels:
+        sigma = lvl["sigma"]
+        lrs_length = df[f"LRS_{sigma}sigma_length"].clip(lower=grid_step)
+        for fts_name in fts_names:
+            ratio_cols[f"{fts_name}_{sigma}sigma_ratio"] = df[f"{fts_name}_{sigma}sigma_length"] / lrs_length
+    ratios = pd.concat([df[keys], pd.DataFrame(ratio_cols)], axis=1)
+    quartiles = ratios.groupby(keys).quantile([0.25, 0.5, 0.75]).unstack()
+    quartiles.columns = [f"{col}_q{int(round(p * 100))}" for col, p in quartiles.columns]
+    paired = summary[keys + ["n_toys"]].merge(quartiles.reset_index(), on=keys)
+    paired.to_csv(paired_summary_path, index=False)
+    logger.info(f"Saved paired summary: {paired_summary_path}")
+
+    plot_construction_boxplots(summary, statistic_names, alpha_levels, mu_grid, plots_dir)
+
+
+def plot_construction_boxplots(summary, statistic_names, alpha_levels, mu_grid, plots_dir,
+                               title=None, paired_dir=None):
+    """Coverage and average-length boxplots from a construction summary (one figure per level with
+    every statistic, then one LRS-vs-FTS pair per FTS statistic, in paired_dir, default plots_dir),
+    each optionally titled."""
+    paired_dir = paired_dir or plots_dir
+    fts_names = [name for name in statistic_names if name != "LRS"]
+    logger.info("Generating boxplots (one length + one coverage plot per confidence level).")
+    for lvl in alpha_levels:
+        sigma = lvl["sigma"]
+        length_cols   = [f"{name}_{sigma}sigma_avg_length" for name in statistic_names]
+        coverage_cols = [f"{name}_{sigma}sigma_coverage" for name in statistic_names]
+        save_boxplot(
+            summary, mu_grid, length_cols, statistic_names,
+            ylabel=f"Average CI length ({sigma}$\\sigma$)", plots_dir=plots_dir,
+            output_name=f"length_boxplot_{sigma}sigma.png", ylim=(0, None), title=title,
+        )
+        save_boxplot(
+            summary, mu_grid, coverage_cols, statistic_names,
+            ylabel=f"Coverage proportion ({sigma}$\\sigma$)", plots_dir=plots_dir,
+            output_name=f"coverage_boxplot_{sigma}sigma.png",
+            reference_line=lvl["alpha"], ylim=(0, 1), title=title,
+        )
+
+    logger.info("Generating paired LRS-vs-each-FTS-variant boxplots.")
+    for lvl in alpha_levels:
+        sigma = lvl["sigma"]
+        for fts_name in fts_names:
+            save_boxplot(
+                summary, mu_grid,
+                [f"LRS_{sigma}sigma_avg_length", f"{fts_name}_{sigma}sigma_avg_length"],
+                ["LRS", fts_name],
+                ylabel=f"Average CI length ({sigma}$\\sigma$)", plots_dir=paired_dir,
+                output_name=f"length_boxplot_{sigma}sigma_LRS_vs_{fts_name}.png", ylim=(0, None), title=title,
+            )
+            save_boxplot(
+                summary, mu_grid,
+                [f"LRS_{sigma}sigma_coverage", f"{fts_name}_{sigma}sigma_coverage"],
+                ["LRS", fts_name],
+                ylabel=f"Coverage proportion ({sigma}$\\sigma$)", plots_dir=paired_dir,
+                output_name=f"coverage_boxplot_{sigma}sigma_LRS_vs_{fts_name}.png",
+                reference_line=lvl["alpha"], ylim=(0, 1), title=title,
+            )
 
 
 def main():
@@ -410,89 +512,12 @@ def main():
                     logger.info(f"Completed {n_done}/{len(futures)} toys")
 
     logger.info("All toys complete. Aggregating summary statistics.")
-    df = pd.read_csv(results_path)
-    agg_kwargs = {}
-    for name in statistic_names:
-        for lvl in alpha_levels:
-            prefix = f"{name}_{lvl['sigma']}sigma"
-            agg_kwargs[f"{prefix}_avg_length"] = (f"{prefix}_length", "mean")
-            agg_kwargs[f"{prefix}_length_q25"] = (f"{prefix}_length", lambda x: x.quantile(0.25))
-            agg_kwargs[f"{prefix}_length_q50"] = (f"{prefix}_length", "median")
-            agg_kwargs[f"{prefix}_length_q75"] = (f"{prefix}_length", lambda x: x.quantile(0.75))
-            agg_kwargs[f"{prefix}_coverage"]   = (f"{prefix}_covered", "mean")
-            # Fraction of toys where no scan point was accepted anywhere (the
-            # test statistic never dipped below its QR-predicted critical
-            # value) -- _construct_ci reports these as NaN lower/upper bounds,
-            # zero length, not covered. Much more common for FTS than LRS
-            # (LRS is always min-subtracted per toy, guaranteeing at least one
-            # accepted point at its own minimum; FTS's toy-specific
-            # focus-weighted denominator has no such guarantee).
-            agg_kwargs[f"{prefix}_nan_rate"] = (f"{prefix}_lower", lambda x: x.isna().mean())
-    summary = df.groupby(["mu_true", "tes_true"]).agg(n_toys=("toy_index", "count"), **agg_kwargs).reset_index()
-    os.makedirs(os.path.dirname(summary_path), exist_ok=True)
-    summary.to_csv(summary_path, index=False)
-    logger.info(f"Saved summary: {summary_path}")
-
-    # Paired per-toy length ratio FTS / LRS (both evaluated on the same toy),
-    # summarized by quartiles across toys. The LRS denominator is floored at
-    # the scan-grid spacing -- its resolution -- so empty or single-point LRS
-    # intervals (length 0) don't blow up the ratio.
-    fts_names = [name for name in statistic_names if name != "LRS"]
-    keys = ["mu_true", "tes_true"]
     paired_summary_path = config_workflow["output"].get(
         "paired_summary_path",
         os.path.join(os.path.dirname(summary_path), "paired_construction_summary.csv"),
     )
-    grid_step = scan_grid[1] - scan_grid[0]
-    ratio_cols = {}
-    for lvl in alpha_levels:
-        sigma = lvl["sigma"]
-        lrs_length = df[f"LRS_{sigma}sigma_length"].clip(lower=grid_step)
-        for fts_name in fts_names:
-            ratio_cols[f"{fts_name}_{sigma}sigma_ratio"] = df[f"{fts_name}_{sigma}sigma_length"] / lrs_length
-    ratios = pd.concat([df[keys], pd.DataFrame(ratio_cols)], axis=1)
-    quartiles = ratios.groupby(keys).quantile([0.25, 0.5, 0.75]).unstack()
-    quartiles.columns = [f"{col}_q{int(round(p * 100))}" for col, p in quartiles.columns]
-    paired = summary[keys + ["n_toys"]].merge(quartiles.reset_index(), on=keys)
-    paired.to_csv(paired_summary_path, index=False)
-    logger.info(f"Saved paired summary: {paired_summary_path}")
-
-    logger.info("Generating boxplots (one length + one coverage plot per confidence level).")
-    for lvl in alpha_levels:
-        sigma = lvl["sigma"]
-        length_cols   = [f"{name}_{sigma}sigma_avg_length" for name in statistic_names]
-        coverage_cols = [f"{name}_{sigma}sigma_coverage" for name in statistic_names]
-        save_boxplot(
-            summary, mu_grid, length_cols, statistic_names,
-            ylabel=f"Average CI length ({sigma}$\\sigma$)", plots_dir=plots_dir,
-            output_name=f"length_boxplot_{sigma}sigma.png", ylim=(0, None),
-        )
-        save_boxplot(
-            summary, mu_grid, coverage_cols, statistic_names,
-            ylabel=f"Coverage proportion ({sigma}$\\sigma$)", plots_dir=plots_dir,
-            output_name=f"coverage_boxplot_{sigma}sigma.png",
-            reference_line=lvl["alpha"], ylim=(0, 1),
-        )
-
-    logger.info("Generating paired LRS-vs-each-FTS-variant boxplots.")
-    for lvl in alpha_levels:
-        sigma = lvl["sigma"]
-        for fts_name in fts_names:
-            save_boxplot(
-                summary, mu_grid,
-                [f"LRS_{sigma}sigma_avg_length", f"{fts_name}_{sigma}sigma_avg_length"],
-                ["LRS", fts_name],
-                ylabel=f"Average CI length ({sigma}$\\sigma$)", plots_dir=plots_dir,
-                output_name=f"length_boxplot_{sigma}sigma_LRS_vs_{fts_name}.png", ylim=(0, None),
-            )
-            save_boxplot(
-                summary, mu_grid,
-                [f"LRS_{sigma}sigma_coverage", f"{fts_name}_{sigma}sigma_coverage"],
-                ["LRS", fts_name],
-                ylabel=f"Coverage proportion ({sigma}$\\sigma$)", plots_dir=plots_dir,
-                output_name=f"coverage_boxplot_{sigma}sigma_LRS_vs_{fts_name}.png",
-                reference_line=lvl["alpha"], ylim=(0, 1),
-            )
+    summarize_and_plot(results_path, summary_path, paired_summary_path, plots_dir,
+                       statistic_names, alpha_levels, mu_grid, scan_grid)
 
     logger.info("Construction study workflow completed successfully.")
 

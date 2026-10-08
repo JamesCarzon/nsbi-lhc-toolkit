@@ -48,7 +48,10 @@ from catboost import CatBoostRegressor
 import nsbi_common_utils
 from nsbi_common_utils.trunct import trunct
 from nsbi_common_utils.quantile_regression import train_qr_algorithm, _select_n_jobs
-from toy_study import load_statistics_config
+# Shared modules (toy_study, ...) live one level up, in scripts/.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+from toy_study import build_model, load_statistics_config, yield_scale_path
 
 import gmm_analytic
 import math as _math
@@ -127,6 +130,12 @@ def parse_args():
              "samples CSV when sharding data generation across machines).",
     )
     parser.add_argument(
+        "--yield_scale", type=float, default=1.0,
+        help="Multiply every histogram yield by this factor (sample size 1050 * yield_scale; see "
+             "workspace_builder.scale_workspace). Outputs (samples CSV, QR models, plots) get an "
+             "'_x{yield_scale}' suffix when it isn't 1. Histogram model only.",
+    )
+    parser.add_argument(
         "--samples_only", action="store_true",
         help="Only run the toy-throwing/test-statistic data-generation phase "
              "and exit -- skip QR training and example-plot generation.",
@@ -167,44 +176,15 @@ def append_result_row(results_path, row, fieldnames):
         os.fsync(f.fileno())
 
 
-def build_model(fit_config_path, measurement):
-    """Build the workspace + sbi_parametric_model + inference wrapper for one
-    fit config. Mirrors toy_study.py's build_model."""
-    workspace = nsbi_common_utils.workspace_builder.WorkspaceBuilder(config_path=fit_config_path).build()
-    model = nsbi_common_utils.models.sbi_parametric_model(workspace=workspace, measurement_to_fit=measurement)
-
-    list_params, init_values = model.get_model_parameters()
-    num_unconstrained = model.num_unconstrained_param
-    idx_mu = list_params.index("mu")
-    idx_nu = list_params.index("nu_pull")
-
-    inference_obj = nsbi_common_utils.inference.inference(
-        model_nll=model.model,
-        initial_values=init_values,
-        list_parameters=list_params,
-        num_unconstrained_params=num_unconstrained,
-        model_grad=model.model_grad,
-    )
-
-    return {
-        "model": model,
-        "inference": inference_obj,
-        "list_params": list_params,
-        "init_values": init_values,
-        "idx_mu": idx_mu,
-        "idx_nu": idx_nu,
-    }
-
-
 # Module-level, per-process cache -- see the Higgs version's docstring for
 # why models can't be shared across joblib worker processes.
 _worker_model_cache = {}
 
 
-def _get_cached_model(fit_config_path, measurement):
-    key = (fit_config_path, measurement)
+def _get_cached_model(fit_config_path, measurement, yield_scale=1.0):
+    key = (fit_config_path, measurement, yield_scale)
     if key not in _worker_model_cache:
-        _worker_model_cache[key] = build_model(fit_config_path, measurement)
+        _worker_model_cache[key] = build_model(fit_config_path, measurement, yield_scale)
     return _worker_model_cache[key]
 
 
@@ -245,11 +225,11 @@ def _build_statistics(statistics_cfg):
 def _process_one_sample(sample_index, mu_true, nu_true, rng_seed,
                          fit_config_path, measurement, scan_param, scan_grid,
                          fit_strategy, freeze_params, statistics_cfg,
-                         results_path, fieldnames, bounds=None):
+                         results_path, fieldnames, bounds=None, yield_scale=1.0):
     """(ii)-(iv) for one (mu_true, nu_true) draw: throw a toy, evaluate every
     configured named statistic at the null hypothesis in ONE
     perform_multi_profile_scan call, append the result row."""
-    model = _get_cached_model(fit_config_path, measurement)
+    model = _get_cached_model(fit_config_path, measurement, yield_scale)
     statistics = _build_statistics(statistics_cfg)
 
     true_param_vec = np.array(model["init_values"], dtype=float, copy=True)
@@ -328,7 +308,8 @@ _ALPHA_CURVE_COLORS = ["crimson", "steelblue", "darkorange", "seagreen"]
 
 def generate_example_plots(fit_config_path, measurement, grid_points,
                             scan_param, scan_grid, scan_range, fit_strategy, freeze_params,
-                            statistics_cfg, alpha_levels, qr_models_dir, plots_dir, bounds=None):
+                            statistics_cfg, alpha_levels, qr_models_dir, plots_dir, bounds=None,
+                            yield_scale=1.0):
     """For each (mu_true, nu_true) point on toy_study.py's grid, throw one
     illustrative example toy, compute every configured statistic's NLL scan
     plus the restricted-MLE nu curve in ONE perform_multi_profile_scan call,
@@ -343,7 +324,7 @@ def generate_example_plots(fit_config_path, measurement, grid_points,
             qr.load_model(os.path.join(qr_models_dir, f"{name}_{lvl['sigma']}sigma_qr_model.cbm"))
             qr_models[(name, lvl['sigma'])] = qr
 
-    model = build_model(fit_config_path, measurement)
+    model = build_model(fit_config_path, measurement, yield_scale)
 
     for mu_true, nu_true in grid_points:
         true_param_vec = np.array(model["init_values"], dtype=float, copy=True)
@@ -427,9 +408,15 @@ def main():
         root, ext = os.path.splitext(path.rstrip("/"))
         return f"{root}_nsbi{ext}" if ext else f"{path.rstrip('/')}_nsbi/"
 
-    results_path = args.results_path if args.results_path is not None else _suffix_nsbi(config_workflow["output"]["results_path"])
-    models_dir = _suffix_nsbi(config_workflow["output"]["models_dir"])
-    plots_dir = _suffix_nsbi(config_workflow["output"]["plots_dir"])
+    yield_scale = args.yield_scale
+    if yield_scale != 1 and args.model == "nsbi":
+        raise ValueError("--yield_scale is only supported for the histogram model")
+    if yield_scale != 1:
+        logger.info(f"Histogram yields scaled by {yield_scale:g} (sample size {1050 * yield_scale:g})")
+    results_path = args.results_path if args.results_path is not None else yield_scale_path(
+        _suffix_nsbi(config_workflow["output"]["results_path"]), yield_scale)
+    models_dir = yield_scale_path(_suffix_nsbi(config_workflow["output"]["models_dir"]), yield_scale)
+    plots_dir = yield_scale_path(_suffix_nsbi(config_workflow["output"]["plots_dir"]), yield_scale)
 
     cap_note = "memory cap skipped (explicit --n_jobs)" if args.n_jobs is not None else "memory-capped"
     logger.info(f"Resolved n_jobs={n_jobs} (from config/CLI value {n_jobs_config}, {cap_note})")
@@ -457,7 +444,7 @@ def main():
                 i, float(mu_draws[i]), float(nu_draws[i]), toy_seeds[i],
                 fit_config_path, measurement, scan_param, scan_grid,
                 fit_strategy, freeze_params, statistics_cfg,
-                results_path, fieldnames, bounds,
+                results_path, fieldnames, bounds, yield_scale,
             )
             for i in todo
         )
@@ -499,7 +486,7 @@ def main():
     generate_example_plots(
         fit_config_path, measurement, toy_grid_points,
         scan_param, scan_grid, scan_range, fit_strategy, freeze_params,
-        statistics_cfg, alpha_levels, models_dir, plots_dir, bounds,
+        statistics_cfg, alpha_levels, models_dir, plots_dir, bounds, yield_scale,
     )
 
     logger.info("train_quantile_regression workflow completed successfully.")

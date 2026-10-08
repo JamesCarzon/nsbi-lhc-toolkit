@@ -301,11 +301,24 @@ def plot_scan_time_comparison(results_path, plots_dir):
     logger.info(f"Saved timing summary: {summary_path}")
 
 
-def build_model(fit_config_path, measurement):
+def yield_scale_path(path, yield_scale):
+    """Output path for a run at `yield_scale`: unchanged at 1, otherwise with "_x{yield_scale}"
+    inserted before the extension (or appended to a directory)."""
+    if yield_scale == 1:
+        return path
+    root, ext = os.path.splitext(path.rstrip("/"))
+    return f"{root}_x{yield_scale:g}{ext}" if ext else f"{path.rstrip('/')}_x{yield_scale:g}"
+
+
+def build_model(fit_config_path, measurement, yield_scale=1.0):
     """Build the workspace + sbi_parametric_model + inference wrapper for one
     fit config, keyed by this model's OWN parameter ordering (never share
-    across the histogram/NSBI models)."""
+    across the histogram/NSBI models). yield_scale != 1 scales every binned
+    yield (workspace_builder.scale_workspace), i.e. runs at a total rate of
+    1050 * yield_scale (the templates are normalised to 50 pos + 1000 neg at mu=1)."""
     workspace = nsbi_common_utils.workspace_builder.WorkspaceBuilder(config_path=fit_config_path).build()
+    if yield_scale != 1:
+        workspace = nsbi_common_utils.workspace_builder.scale_workspace(workspace, yield_scale)
     model = nsbi_common_utils.models.sbi_parametric_model(workspace=workspace, measurement_to_fit=measurement)
 
     list_params, init_values = model.get_model_parameters()

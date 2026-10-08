@@ -1,6 +1,6 @@
 # Gaussian mixture example -- spike-and-slab variant
 
-Sibling of [`../gaussian_mixture/`](../gaussian_mixture/), built to fix a
+Sibling of [`../../examples_archive/gaussian_mixture/`](../../examples_archive/gaussian_mixture/), built to fix a
 boundary-driven coverage miscalibration found there (1-sigma coverage
 over-covered at `mu=0`, under-covered at `mu=0.3-0.6`, recovering by
 `mu=0.9` -- the textbook Self-Liang/Chernoff phenomenon for a
@@ -34,8 +34,8 @@ Everything else -- the NSBI/histogram `WorkspaceBuilder` machinery, the
 `nu`/`nu_pull` NormPlusShape systematic setup (names kept as-is despite the
 new additive-shift meaning), resumable CSVs, QR calibration, joblib
 sharding patterns -- is unchanged from the parent example; see its
-[README](../gaussian_mixture/README.md) and
-[KNOWN_ISSUES.md](../gaussian_mixture/KNOWN_ISSUES.md) for that shared
+[README](../../examples_archive/gaussian_mixture/README.md) and
+[KNOWN_ISSUES.md](../../examples_archive/gaussian_mixture/KNOWN_ISSUES.md) for that shared
 background (toolkit-level fixes documented there -- pool-depletion in
 `throw_toy`, the K-normalization bug, the `nu_pull` reparametrization --
 all apply here too, inherited via the same `nsbi_common_utils` toolkit).
@@ -48,16 +48,76 @@ event histograms via `WorkspaceBuilder`'s binned NormPlusShape morphing.
 Run order for the binned-only path (see `run_binned_pipeline.sh`):
 
 ```
-simulate_gmm.py                       # analytic sampling -> ROOT ntuples (pos/neg, nominal + nu up/dn)
-toy_study.py --models hist            # pseudo-experiments at a grid of true (mu, nu), histogram only
-train_quantile_regression.py          # QR calibration of LRS/FTS critical values (default: --model hist)
-perform_construction_study.py         # coverage/interval-length study (default: --model hist)
+scripts/simulate_gmm.py                                   # analytic sampling -> ROOT ntuples (pos/neg, nominal + nu up/dn)
+scripts/toy_study.py --models hist                        # pseudo-experiments at a grid of true (mu, nu), histogram only
+scripts/quantile_regression/train_quantile_regression.py  # QR calibration of LRS/FTS critical values (default: --model hist)
+scripts/quantile_regression/run_construction_study.py     # coverage/interval-length study (default: --model hist)
+scripts/quantile_regression/study_qr_sample_size_mse.py   # QR accuracy vs. QR training-set size
 ```
+
+## Script layout
+
+All scripts run from this directory (`python scripts/<...>.py --config config.pipeline.yaml`).
+
+- `scripts/`: the common pipeline (simulation, NRE/systematics training, fits, toys) and the modules
+  the studies share (`toy_study.py`, `gmm_analytic.py`).
+- `scripts/quantile_regression/`: critical values from quantile regression: QR training, the
+  construction study, the QR-training-size study, and shard merging.
+- `scripts/asymptotic/`: the same questions answered with asymptotic formulas instead of QR
+  (`nsbi_common_utils.asymptotics`, with the exact binned-model Fisher information J_e): Wilks for
+  LRS, and for FTS either the wide-focus cutoff C_A (`fts_cutoff`, valid when the focus is much wider
+  than the likelihood) or the Gaussian-product cutoff C_B (`fts_cutoff_gaussian_product`, focus
+  moment-matched to a Gaussian, valid when the two widths are comparable). Which applies is set by
+  rho = J_e var_f, the focus width relative to the likelihood width.
+  - `run_sample_size_scaling.py` (wrapping `sample_size_scaling.py`): the cutoff comparison. For yield
+    scales k = 1/16 ... 8 and a grid of true (mu, nu), high-statistics MC quantiles of all 17 QR
+    statistics against C_A, C_B, the QR trained at the same scale (k = 1, 2, 4) and the k = 1 QR at
+    every scale -- both as quantile estimates at the truth (RelMSE vs. the MC quantile) and as
+    per-toy plug-in cutoffs (realised coverage), plotted against rho
+    (`sample_size_scaling_study` config block; analysis in `nsbi_common_utils.cutoff_comparison`).
+    `--scales`/`--results_path` split the toys across hosts; `--analysis_only` redoes the summary
+    and figures. The earlier single-focus version is in `scripts/asymptotic/archive/`.
+  - `run_construction_study.py` (wrapping `construction_study.py`): the construction study with
+    formula cutoffs, paired toy by toy with the QR run (reads the `construction_study` block;
+    outputs get an `_asymptotic` suffix). `--approximation product` uses C_B instead of C_A
+    (`_asymptotic_product` outputs); `--approximation wide product` computes both from one scan per
+    toy. Supports `--yield_scale` like the QR construction study. `run_asymptotic_construction_scales.sh`
+    runs both approximations at every yield scale of the cutoff study (1/16 ... 8).
+  - `compare_construction.py`: collects every QR / C_A / C_B construction summary at every scale into
+    `output/construction_study/construction_comparison.csv` and draws coverage and interval length
+    vs. true mu (per scale) and vs. scale in `output/plots/construction_comparison/`.
+  - `make_core_figures.py`: the core results figures -- the construction study's coverage and
+    interval-length boxplots with C_B cutoffs, one directory per sample-size scale, in
+    `output/figures/construction_C_B/k{scale}/` (`paired/`: LRS vs. each FTS focus). Reads only the
+    C_B construction summaries, so it reruns in seconds.
+
+Superseded runs (every earlier `*_archive_*` output and plot directory) are kept under
+`output/archive/`, with their original relative paths.
+
+Anything that fans out over loky workers with a per-worker model cache is launched through its
+`run_*.py` wrapper, never as `__main__` (see `scripts/quantile_regression/run_construction_study.py`).
+
+## Differences from FAIR_universe_Higgs_tautau
+
+Same pipeline shape and the same 17 statistics (LRS + 16 FTS focus configs); these differ:
+
+- **QR models**: one single-quantile CatBoost model per (statistic, level) here; one `MultiQuantile`
+  model per statistic there (see `KNOWN_ISSUES.md` for why this example split them).
+- **Nuisance bounds**: `SCAN_BOUNDS` on `nu_pull` in QR training *and* construction here. FAIR
+  applies its TES/JES bounds in construction only, so its QR is trained on unbounded fits.
+- **Scan grids**: 201 points on [-1, 5] for both QR training and construction here; FAIR trains QR on
+  76 points and constructs on 301.
+- **Options only here**: `--model nsbi`, `--yield_scale` for QR training and the QR construction study
+  (FAIR has it only in the asymptotic construction study), and construction sharding
+  (`--seed`/`--results_path` + `merge_construction_shards.py`).
+- **Sample-size study**: here, the full cutoff comparison (C_A, C_B, QR vs. MC, yield scales
+  1/16-8, realised coverage). FAIR still has the earlier design (relative scales 1.0-0.1, C_A
+  only, QR comparison via `plot_qr_vs_formula_error.py`) and hasn't been rerun since its fixes.
 
 `parameter_fitting.py` is skipped for now -- it always builds both hist and
 NSBI workspaces in one script and would fail without trained NSBI ratios;
 it would need a `--model`-style flag (matching
-`train_quantile_regression.py`/`perform_construction_study.py`) to support
+`quantile_regression/train_quantile_regression.py`/`perform_construction_study.py`) to support
 a histogram-only mode.
 
 The full NSBI path (`neural_likelihood_ratio_estimation.py`,

@@ -181,7 +181,7 @@ toy_study:
 # regressor for each statistic's critical value as a function of (mu, nu).
 train_quantile_regression:
   histogram_fit_config: "./config_fit_histogram.yml"
-  nsbi_fit_config: "./config_fit_nsbi.yml"   # used when scripts/train_quantile_regression.py --model nsbi
+  nsbi_fit_config: "./config_fit_nsbi.yml"   # used when scripts/quantile_regression/train_quantile_regression.py --model nsbi
   measurement: "gaussian_mixture_signal_strength"
   seed: 123
   n_samples: 100000  # TOTAL desired -- was 50000 in the parent gaussian_mixture example;
@@ -189,7 +189,7 @@ train_quantile_regression:
                       # more complex (negative-inclusive) calibration domain -- see KNOWN_ISSUES.md.
                       # Shard across machines the same way as the parent example
                       # (--n_samples <shard_size> --seed <distinct> --results_path <shard>.csv
-                      # --samples_only, merged with scripts/merge_qr_shards.py) -- NSBI GPU-bound
+                      # --samples_only, merged with scripts/quantile_regression/merge_qr_shards.py) -- NSBI GPU-bound
                       # compute doesn't parallelize across processes on one machine (confirmed
                       # empirically there: n_jobs=4 gave no speedup over n_jobs=1).
   n_jobs: -2
@@ -204,20 +204,126 @@ train_quantile_regression:
                               # the nearest scan-grid point, so a mismatched range would
                               # silently clamp samples to the wrong point.
     scan_size: 201  # increased from 101 -- see KNOWN_ISSUES.md's scan-resolution diagnostic.
-    # Emulating Higgs's own 3x3 sigma/df FTS sweep (Higgs used sigma
-    # [0.6,1.2,2.4], df [5,15,25]) -- replaces model.tex's FTS_narrow/FTS_wide
-    # (df=30 fixed) with a genuine grid, per user request. LRS + 9 FTS
-    # variants = 10 named statistics total.
+    # Same focus grid as FAIR_universe_Higgs_tautau (its scripts/solve_focus_scales.py): target
+    # (untruncated) std in {0.125, 0.25, 0.5, 1.0} x df in {5, 10, 20, inf}, with the Student-t
+    # scale solved from std and df; all centred at mu=1 on [-1, 5]. LRS + 16 FTS = 17 statistics.
+    # Replaced the earlier scale {0.5, 1, 2} x df {5, 10, 15} grid (outputs archived under
+    # output/archive/*_archive_pre_focus_std_grid/).
     statistics:
       - name: "LRS"
         focus: null
-      - name_template: "FTS_s{sigma}_df{df}"
-        focus_grid:
+      - name: "FTS_std0.125_df5"
+        focus:
           a: -1.0
           b: 5.0
+          df: 5.0
           mu: 1.0
-          sigma: [0.5, 1.0, 2.0]
-          df: [5, 10, 15]
+          sigma: 0.09682458365518543
+      - name: "FTS_std0.125_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.11180339887498948
+      - name: "FTS_std0.125_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.11858541225631422
+      - name: "FTS_std0.125_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 0.125
+      - name: "FTS_std0.25_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.19364916731037085
+      - name: "FTS_std0.25_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.22360679774997896
+      - name: "FTS_std0.25_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.23717082451262844
+      - name: "FTS_std0.25_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 0.25
+      - name: "FTS_std0.5_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.3872983346207417
+      - name: "FTS_std0.5_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.4472135954999579
+      - name: "FTS_std0.5_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.4743416490252569
+      - name: "FTS_std0.5_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 0.5
+      - name: "FTS_std1.0_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.7745966692414834
+      - name: "FTS_std1.0_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.8944271909999159
+      - name: "FTS_std1.0_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.9486832980505138
+      - name: "FTS_std1.0_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 1.0
   quantile_regression:
     algorithm: "cat-gb"
     alpha_levels:
@@ -236,12 +342,12 @@ train_quantile_regression:
 # only -- the QR models were calibrated on its test-statistic distributions.
 construction_study:
   histogram_fit_config: "./config_fit_histogram.yml"
-  nsbi_fit_config: "./config_fit_nsbi.yml"   # used when scripts/perform_construction_study.py --model nsbi
+  nsbi_fit_config: "./config_fit_nsbi.yml"   # used when scripts/quantile_regression/perform_construction_study.py --model nsbi
   measurement: "gaussian_mixture_signal_strength"
   seed: 77
   n_toys: 1000   # TOTAL desired -- sharded 500/500 across ghidorah1+ghidorah2 via
                   # --n_toys 500 --seed <distinct> --results_path <shard>.csv, then merged
-                  # with scripts/merge_construction_shards.py. Matches Higgs's own scale.
+                  # with scripts/quantile_regression/merge_construction_shards.py. Matches Higgs's own scale.
   fit_strategy: 2
   freeze_params: []
   n_jobs: -2
@@ -263,13 +369,118 @@ construction_study:
     statistics:
       - name: "LRS"
         focus: null
-      - name_template: "FTS_s{sigma}_df{df}"
-        focus_grid:
+      - name: "FTS_std0.125_df5"
+        focus:
           a: -1.0
           b: 5.0
+          df: 5.0
           mu: 1.0
-          sigma: [0.5, 1.0, 2.0]
-          df: [5, 10, 15]
+          sigma: 0.09682458365518543
+      - name: "FTS_std0.125_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.11180339887498948
+      - name: "FTS_std0.125_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.11858541225631422
+      - name: "FTS_std0.125_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 0.125
+      - name: "FTS_std0.25_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.19364916731037085
+      - name: "FTS_std0.25_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.22360679774997896
+      - name: "FTS_std0.25_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.23717082451262844
+      - name: "FTS_std0.25_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 0.25
+      - name: "FTS_std0.5_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.3872983346207417
+      - name: "FTS_std0.5_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.4472135954999579
+      - name: "FTS_std0.5_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.4743416490252569
+      - name: "FTS_std0.5_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 0.5
+      - name: "FTS_std1.0_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.7745966692414834
+      - name: "FTS_std1.0_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.8944271909999159
+      - name: "FTS_std1.0_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.9486832980505138
+      - name: "FTS_std1.0_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 1.0
   qr_models_dir: "./output/train_quantile_regression/models/"
   output:
     results_path: "./output/construction_study/construction_results.csv"
@@ -316,3 +527,38 @@ qr_sample_size_study:
   output:
     results_path: "./output/qr_sample_size_study/mse_results.csv"
     plots_dir: "./output/plots/qr_sample_size_study"
+
+
+# Cutoff comparison vs. sample size (scripts/asymptotic/run_sample_size_scaling.py): for each yield
+# scale k (every histogram yield scaled by k; k = 1 is the nominal 1050 events), throws n_toys toys
+# per true (mu, nu) and records every train_quantile_regression statistic (LRS + the 16 FTS focus
+# configs, same scan grid and bounds as QR training) at the true mu, plus J_e at the truth and at the
+# restricted MLE there. The analysis (nsbi_common_utils.cutoff_comparison) compares the high-stats
+# MC quantile against the wide-focus (C_A) and Gaussian-product (C_B) asymptotic cutoffs and against
+# QR (scale-matched where trained, and the k = 1 QR at every scale), both as quantile estimates at
+# the truth and as per-toy plug-in cutoffs (realised coverage). The previous single-focus version is
+# archived: scripts/asymptotic/archive/, output/archive/{,plots/}sample_size_scaling_study_archive_pre_cutoff_comparison/.
+sample_size_scaling_study:
+  histogram_fit_config: "./config_fit_histogram.yml"
+  measurement: "gaussian_mixture_signal_strength"
+  seed: 2025
+  n_toys: 2000        # per (scale, mu, nu) cell; toy seeds are prefix-stable, so this can be raised later
+  n_boot: 200         # bootstrap resamples for the MC quantile's standard error
+  n_jobs: -2
+  fit_strategy: 2
+  freeze_params: []
+  nominal_rate: 1050  # total rate at k = 1 (50 pos + 1000 neg at mu = 1); axis labels only
+  # Append only: seeds are indexed by list position. QR-trained scales (1, 2, 4) first.
+  scales: [1.0, 2.0, 4.0, 0.5, 0.25, 8.0, 0.125, 0.0625, 16.0, 32.0]
+  grid:
+    # Every mu is a point of train_quantile_regression's 201-point [-1, 5] scan grid (spacing 0.03),
+    # so each statistic is evaluated exactly at the true mu (checked at startup).
+    mu: [0.2, 0.5, 0.8, 1.1, 1.4, 2.0, 2.9]
+    nu: [-0.5, 0.0, 0.5]
+  # Statistics, scan grid and alpha levels are read from train_quantile_regression, so they match
+  # the QR models exactly. QR models for yield scale k are in qr_models_dir + "_x{k}" (k != 1).
+  qr_models_dir: "./output/train_quantile_regression/models/"
+  output:
+    results_path: "./output/sample_size_scaling_study/toys.csv"
+    summary_path: "./output/sample_size_scaling_study/summary.csv"
+    plots_dir: "./output/plots/sample_size_scaling_study"

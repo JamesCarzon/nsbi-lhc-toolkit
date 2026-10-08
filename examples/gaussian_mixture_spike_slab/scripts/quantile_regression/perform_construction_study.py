@@ -28,6 +28,7 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import csv
+import gc
 import argparse
 import logging
 import warnings
@@ -44,7 +45,10 @@ from catboost import CatBoostRegressor
 from multiprocessing import Manager
 
 from nsbi_common_utils.quantile_regression import _select_n_jobs
-from toy_study import build_model, load_config, append_result_row, load_statistics_config
+# Shared modules (toy_study, ...) live one level up, in scripts/.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+from toy_study import build_model, load_config, append_result_row, load_statistics_config, yield_scale_path
 from train_quantile_regression import _cap_n_jobs_by_memory, _build_statistics
 
 import gmm_analytic
@@ -121,6 +125,13 @@ def parse_args():
         help="Override the config's n_jobs.",
     )
     parser.add_argument(
+        "--yield_scale", type=float, default=1.0,
+        help="Multiply every histogram yield by this factor (sample size 1050 * yield_scale; see "
+             "workspace_builder.scale_workspace). Loads the QR models trained at the same yield scale "
+             "(train_quantile_regression.py --yield_scale) and suffixes outputs with '_x{yield_scale}'. "
+             "Histogram model only.",
+    )
+    parser.add_argument(
         "--seed", type=int, default=None,
         help="Override the config's seed. Combined with --results_path, lets "
              "independent machines each throw their own IID toy batch for "
@@ -152,21 +163,36 @@ def load_completed(results_path):
 _worker_cache = {}
 _MAX_CONCURRENT_BUILDS = 1
 
+# Worker-global, set once per worker at spawn time by _init_worker (loky initializer/initargs), NOT
+# passed as a per-task argument: a Manager().Semaphore() proxy in every task's arguments makes each
+# task reconnect to the single-threaded Manager server, and that IPC overhead dominated the actual
+# toy compute (workers observed at ~15% CPU each). Same fix as
+# FAIR_universe_Higgs_tautau/scripts/perform_construction_study.py -- see the comment there.
+_build_semaphore = None
 
-def _raise_leak_threshold():
+# Forced gc.collect() every few toys per worker, as in the FAIR version: worker memory was observed to
+# creep over long runs (JAX/XLA buffers in reference cycles), and the ~1-2 GB/worker footprint leaves
+# little headroom on 62 GB hosts.
+_TOYS_SINCE_GC = 0
+_GC_EVERY_N_TOYS = 5
+
+
+def _init_worker(build_semaphore):
     """Runs once in each freshly spawned worker process (loky `initializer`)."""
+    global _build_semaphore
+    _build_semaphore = build_semaphore
     import joblib.externals.loky.process_executor as _pe
     _pe._MAX_MEMORY_LEAK_SIZE = int(4 * 1024**3)
 
 
-def _get_cached(fit_config_path, measurement, qr_models_dir, statistic_names, alpha_levels, build_semaphore=None):
-    key = (fit_config_path, measurement, qr_models_dir, tuple(statistic_names))
+def _get_cached(fit_config_path, measurement, qr_models_dir, statistic_names, alpha_levels, yield_scale=1.0):
+    key = (fit_config_path, measurement, qr_models_dir, tuple(statistic_names), yield_scale)
     if key not in _worker_cache:
-        if build_semaphore is not None:
-            with build_semaphore:
-                model = build_model(fit_config_path, measurement)
+        if _build_semaphore is not None:
+            with _build_semaphore:
+                model = build_model(fit_config_path, measurement, yield_scale)
         else:
-            model = build_model(fit_config_path, measurement)
+            model = build_model(fit_config_path, measurement, yield_scale)
         # One independent single-quantile CatBoost model per (statistic,
         # alpha level) -- see train_quantile_regression.py's _train_one_qr
         # docstring / KNOWN_ISSUES.md for why.
@@ -198,13 +224,14 @@ def _construct_ci(scan_grid, nll, crit, true_value, floor=None):
 def _process_one_toy(mu_true, nu_true, toy_index, rng_seed,
                       fit_config_path, measurement, scan_param, scan_grid,
                       fit_strategy, freeze_params, statistics_cfg, alpha_levels,
-                      qr_models_dir, results_path, fieldnames, build_semaphore=None,
-                      bounds=SCAN_BOUNDS):
+                      qr_models_dir, results_path, fieldnames,
+                      bounds=SCAN_BOUNDS, yield_scale=1.0):
     """One toy at one grid point: throw it, scan every configured statistic
     in ONE perform_multi_profile_scan call, construct one confidence
     interval per (statistic, alpha level) pair, append the result row."""
+    global _TOYS_SINCE_GC
     statistic_names = list(statistics_cfg)
-    cached = _get_cached(fit_config_path, measurement, qr_models_dir, statistic_names, alpha_levels, build_semaphore)
+    cached = _get_cached(fit_config_path, measurement, qr_models_dir, statistic_names, alpha_levels, yield_scale)
     model = cached["model"]
     statistics = _build_statistics(statistics_cfg)
 
@@ -238,9 +265,14 @@ def _process_one_toy(mu_true, nu_true, toy_index, rng_seed,
 
     append_result_row(results_path, row, fieldnames)
 
+    _TOYS_SINCE_GC += 1
+    if _TOYS_SINCE_GC >= _GC_EVERY_N_TOYS:
+        _TOYS_SINCE_GC = 0
+        gc.collect()
+
 
 def save_boxplot(summary, mu_values, value_cols, labels, ylabel,
-                  plots_dir, output_name, reference_line=None, ylim=None):
+                  plots_dir, output_name, reference_line=None, ylim=None, title=None):
     """Grouped boxplot as a function of mu -- one box per (value_cols[i],
     labels[i]) series at each mu tick, boxing the spread across nu (from the
     per-(mu,nu) summary table)."""
@@ -275,12 +307,103 @@ def save_boxplot(summary, mu_values, value_cols, labels, ylabel,
     ax.legend(legend_handles, labels, fontsize=10, frameon=False, ncol=min(n_series, 5))
 
     hep.atlas.label(data=False, label="Internal", loc=0, ax=ax)
+    if title is not None:
+        ax.set_title(title, fontsize=14, pad=14)
     fig.tight_layout()
 
     out_path = os.path.join(plots_dir, output_name)
     fig.savefig(out_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
     logger.info(f"Saved plot: {out_path}")
+
+
+def summarize_and_plot(results_path, summary_path, paired_summary_path, plots_dir,
+                       statistic_names, alpha_levels, mu_grid, scan_grid):
+    """Aggregate a construction-results CSV into the per-(mu, nu) summary and paired
+    FTS/LRS length-ratio summary CSVs, and draw the length/coverage boxplots. Shared with
+    asymptotic/construction_study.py, which writes a CSV with identical columns."""
+    df = pd.read_csv(results_path)
+    agg_kwargs = {}
+    for name in statistic_names:
+        for lvl in alpha_levels:
+            prefix = f"{name}_{lvl['sigma']}sigma"
+            agg_kwargs[f"{prefix}_avg_length"] = (f"{prefix}_length", "mean")
+            agg_kwargs[f"{prefix}_length_q25"] = (f"{prefix}_length", lambda x: x.quantile(0.25))
+            agg_kwargs[f"{prefix}_length_q50"] = (f"{prefix}_length", "median")
+            agg_kwargs[f"{prefix}_length_q75"] = (f"{prefix}_length", lambda x: x.quantile(0.75))
+            agg_kwargs[f"{prefix}_coverage"] = (f"{prefix}_covered", "mean")
+            agg_kwargs[f"{prefix}_nan_rate"] = (f"{prefix}_lower", lambda x: x.isna().mean())
+    summary = df.groupby(["mu_true", "nu_true"]).agg(n_toys=("toy_index", "count"), **agg_kwargs).reset_index()
+    os.makedirs(os.path.dirname(summary_path), exist_ok=True)
+    summary.to_csv(summary_path, index=False)
+    logger.info(f"Saved summary: {summary_path}")
+
+    # Paired per-toy length ratio FTS / LRS (both evaluated on the same toy),
+    # summarized by quartiles across toys. The LRS denominator is floored at
+    # the scan-grid spacing -- its resolution -- so empty or single-point LRS
+    # intervals (length 0) don't blow up the ratio.
+    fts_names = [name for name in statistic_names if name != "LRS"]
+    keys = ["mu_true", "nu_true"]
+    grid_step = scan_grid[1] - scan_grid[0]
+    ratio_cols = {}
+    for lvl in alpha_levels:
+        sigma = lvl["sigma"]
+        lrs_length = df[f"LRS_{sigma}sigma_length"].clip(lower=grid_step)
+        for fts_name in fts_names:
+            ratio_cols[f"{fts_name}_{sigma}sigma_ratio"] = df[f"{fts_name}_{sigma}sigma_length"] / lrs_length
+    ratios = pd.concat([df[keys], pd.DataFrame(ratio_cols)], axis=1)
+    quartiles = ratios.groupby(keys).quantile([0.25, 0.5, 0.75]).unstack()
+    quartiles.columns = [f"{col}_q{int(round(p * 100))}" for col, p in quartiles.columns]
+    paired = summary[keys + ["n_toys"]].merge(quartiles.reset_index(), on=keys)
+    paired.to_csv(paired_summary_path, index=False)
+    logger.info(f"Saved paired summary: {paired_summary_path}")
+
+    plot_construction_boxplots(summary, statistic_names, alpha_levels, mu_grid, plots_dir)
+
+
+def plot_construction_boxplots(summary, statistic_names, alpha_levels, mu_grid, plots_dir,
+                               title=None, paired_dir=None):
+    """Coverage and average-length boxplots from a construction summary (one figure per level with
+    every statistic, then one LRS-vs-FTS pair per FTS statistic, in paired_dir, default plots_dir),
+    each optionally titled."""
+    paired_dir = paired_dir or plots_dir
+    fts_names = [name for name in statistic_names if name != "LRS"]
+    logger.info("Generating boxplots (one length + one coverage plot per confidence level).")
+    for lvl in alpha_levels:
+        sigma = lvl["sigma"]
+        length_cols = [f"{name}_{sigma}sigma_avg_length" for name in statistic_names]
+        coverage_cols = [f"{name}_{sigma}sigma_coverage" for name in statistic_names]
+        save_boxplot(
+            summary, mu_grid, length_cols, statistic_names,
+            ylabel=f"Average CI length ({sigma}$\\sigma$)", plots_dir=plots_dir,
+            output_name=f"length_boxplot_{sigma}sigma.png", ylim=(0, None), title=title,
+        )
+        save_boxplot(
+            summary, mu_grid, coverage_cols, statistic_names,
+            ylabel=f"Coverage proportion ({sigma}$\\sigma$)", plots_dir=plots_dir,
+            output_name=f"coverage_boxplot_{sigma}sigma.png",
+            reference_line=lvl["alpha"], ylim=(0, 1), title=title,
+        )
+
+    logger.info("Generating paired LRS-vs-each-FTS-variant boxplots.")
+    for lvl in alpha_levels:
+        sigma = lvl["sigma"]
+        for fts_name in fts_names:
+            save_boxplot(
+                summary, mu_grid,
+                [f"LRS_{sigma}sigma_avg_length", f"{fts_name}_{sigma}sigma_avg_length"],
+                ["LRS", fts_name],
+                ylabel=f"Average CI length ({sigma}$\\sigma$)", plots_dir=paired_dir,
+                output_name=f"length_boxplot_{sigma}sigma_LRS_vs_{fts_name}.png", ylim=(0, None), title=title,
+            )
+            save_boxplot(
+                summary, mu_grid,
+                [f"LRS_{sigma}sigma_coverage", f"{fts_name}_{sigma}sigma_coverage"],
+                ["LRS", fts_name],
+                ylabel=f"Coverage proportion ({sigma}$\\sigma$)", plots_dir=paired_dir,
+                output_name=f"coverage_boxplot_{sigma}sigma_LRS_vs_{fts_name}.png",
+                reference_line=lvl["alpha"], ylim=(0, 1), title=title,
+            )
 
 
 def main():
@@ -312,14 +435,19 @@ def main():
 
     alpha_levels = load_config(args.config)["train_quantile_regression"]["quantile_regression"]["alpha_levels"]
 
+    if args.yield_scale != 1 and args.model == "nsbi":
+        raise ValueError("--yield_scale is only supported for the histogram model")
+    if args.yield_scale != 1:
+        logger.info(f"Histogram yields scaled by {args.yield_scale:g} (sample size {1050 * args.yield_scale:g})")
+
     def _suffix_nsbi(path):
-        """Mirrors train_quantile_regression.py's _suffix_nsbi -- must find
-        the matching NSBI-trained QR models and never overwrite the
-        histogram run's outputs."""
-        if args.model != "nsbi":
-            return path
-        root, ext = os.path.splitext(path.rstrip("/"))
-        return f"{root}_nsbi{ext}" if ext else f"{path.rstrip('/')}_nsbi/"
+        """Mirrors train_quantile_regression.py's output naming (the '_nsbi' suffix, then the
+        '_x{yield_scale}' one) -- must find the matching QR models (trained at the same model and
+        yield scale) and never overwrite another run's outputs."""
+        if args.model == "nsbi":
+            root, ext = os.path.splitext(path.rstrip("/"))
+            path = f"{root}_nsbi{ext}" if ext else f"{path.rstrip('/')}_nsbi/"
+        return yield_scale_path(path, args.yield_scale)
 
     qr_models_dir = _suffix_nsbi(config_workflow["qr_models_dir"])
 
@@ -366,15 +494,15 @@ def main():
         with Manager() as manager:
             build_semaphore = manager.Semaphore(_MAX_CONCURRENT_BUILDS)
             executor = get_reusable_executor(
-                max_workers=n_jobs, initializer=_raise_leak_threshold, reuse=True,
+                max_workers=n_jobs, initializer=_init_worker, initargs=(build_semaphore,), reuse=True,
             )
             futures = [
                 executor.submit(
                     _process_one_toy, mu_true, nu_true, toy_index, rng_seed,
                     fit_config_path, measurement, scan_param, scan_grid,
                     fit_strategy, freeze_params, statistics_cfg, alpha_levels,
-                    qr_models_dir, results_path, fieldnames, build_semaphore,
-                    bounds,
+                    qr_models_dir, results_path, fieldnames,
+                    bounds, args.yield_scale,
                 )
                 for mu_true, nu_true, toy_index, rng_seed in tasks
             ]
@@ -386,82 +514,12 @@ def main():
                     logger.info(f"Completed {n_done}/{len(futures)} toys")
 
     logger.info("All toys complete. Aggregating summary statistics.")
-    df = pd.read_csv(results_path)
-    agg_kwargs = {}
-    for name in statistic_names:
-        for lvl in alpha_levels:
-            prefix = f"{name}_{lvl['sigma']}sigma"
-            agg_kwargs[f"{prefix}_avg_length"] = (f"{prefix}_length", "mean")
-            agg_kwargs[f"{prefix}_length_q25"] = (f"{prefix}_length", lambda x: x.quantile(0.25))
-            agg_kwargs[f"{prefix}_length_q50"] = (f"{prefix}_length", "median")
-            agg_kwargs[f"{prefix}_length_q75"] = (f"{prefix}_length", lambda x: x.quantile(0.75))
-            agg_kwargs[f"{prefix}_coverage"] = (f"{prefix}_covered", "mean")
-            agg_kwargs[f"{prefix}_nan_rate"] = (f"{prefix}_lower", lambda x: x.isna().mean())
-    summary = df.groupby(["mu_true", "nu_true"]).agg(n_toys=("toy_index", "count"), **agg_kwargs).reset_index()
-    os.makedirs(os.path.dirname(summary_path), exist_ok=True)
-    summary.to_csv(summary_path, index=False)
-    logger.info(f"Saved summary: {summary_path}")
-
-    # Paired per-toy length ratio FTS / LRS (both evaluated on the same toy),
-    # summarized by quartiles across toys. The LRS denominator is floored at
-    # the scan-grid spacing -- its resolution -- so empty or single-point LRS
-    # intervals (length 0) don't blow up the ratio.
-    fts_names = [name for name in statistic_names if name != "LRS"]
-    keys = ["mu_true", "nu_true"]
     paired_summary_path = _suffix_nsbi(config_workflow["output"].get(
         "paired_summary_path",
         os.path.join(os.path.dirname(config_workflow["output"]["summary_path"]), "paired_construction_summary.csv"),
     ))
-    grid_step = scan_grid[1] - scan_grid[0]
-    ratio_cols = {}
-    for lvl in alpha_levels:
-        sigma = lvl["sigma"]
-        lrs_length = df[f"LRS_{sigma}sigma_length"].clip(lower=grid_step)
-        for fts_name in fts_names:
-            ratio_cols[f"{fts_name}_{sigma}sigma_ratio"] = df[f"{fts_name}_{sigma}sigma_length"] / lrs_length
-    ratios = pd.concat([df[keys], pd.DataFrame(ratio_cols)], axis=1)
-    quartiles = ratios.groupby(keys).quantile([0.25, 0.5, 0.75]).unstack()
-    quartiles.columns = [f"{col}_q{int(round(p * 100))}" for col, p in quartiles.columns]
-    paired = summary[keys + ["n_toys"]].merge(quartiles.reset_index(), on=keys)
-    paired.to_csv(paired_summary_path, index=False)
-    logger.info(f"Saved paired summary: {paired_summary_path}")
-
-    logger.info("Generating boxplots (one length + one coverage plot per confidence level).")
-    for lvl in alpha_levels:
-        sigma = lvl["sigma"]
-        length_cols = [f"{name}_{sigma}sigma_avg_length" for name in statistic_names]
-        coverage_cols = [f"{name}_{sigma}sigma_coverage" for name in statistic_names]
-        save_boxplot(
-            summary, mu_grid, length_cols, statistic_names,
-            ylabel=f"Average CI length ({sigma}$\\sigma$)", plots_dir=plots_dir,
-            output_name=f"length_boxplot_{sigma}sigma.png", ylim=(0, None),
-        )
-        save_boxplot(
-            summary, mu_grid, coverage_cols, statistic_names,
-            ylabel=f"Coverage proportion ({sigma}$\\sigma$)", plots_dir=plots_dir,
-            output_name=f"coverage_boxplot_{sigma}sigma.png",
-            reference_line=lvl["alpha"], ylim=(0, 1),
-        )
-
-    logger.info("Generating paired LRS-vs-each-FTS-variant boxplots.")
-    for lvl in alpha_levels:
-        sigma = lvl["sigma"]
-        for fts_name in fts_names:
-            save_boxplot(
-                summary, mu_grid,
-                [f"LRS_{sigma}sigma_avg_length", f"{fts_name}_{sigma}sigma_avg_length"],
-                ["LRS", fts_name],
-                ylabel=f"Average CI length ({sigma}$\\sigma$)", plots_dir=plots_dir,
-                output_name=f"length_boxplot_{sigma}sigma_LRS_vs_{fts_name}.png", ylim=(0, None),
-            )
-            save_boxplot(
-                summary, mu_grid,
-                [f"LRS_{sigma}sigma_coverage", f"{fts_name}_{sigma}sigma_coverage"],
-                ["LRS", fts_name],
-                ylabel=f"Coverage proportion ({sigma}$\\sigma$)", plots_dir=plots_dir,
-                output_name=f"coverage_boxplot_{sigma}sigma_LRS_vs_{fts_name}.png",
-                reference_line=lvl["alpha"], ylim=(0, 1),
-            )
+    summarize_and_plot(results_path, summary_path, paired_summary_path, plots_dir,
+                       statistic_names, alpha_levels, mu_grid, scan_grid)
 
     logger.info("Construction study workflow completed successfully.")
 

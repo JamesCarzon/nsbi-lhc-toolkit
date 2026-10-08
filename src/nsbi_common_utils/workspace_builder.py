@@ -1,4 +1,4 @@
-import json, math, re
+import copy, json, math, re
 import numpy as np
 import pandas as pd
 from collections.abc import Callable as CABC
@@ -467,3 +467,38 @@ class WorkspaceBuilder:
         """
         with open(path) as f:
             return json.load(f)
+
+
+def scale_workspace(workspace: dict, k: float) -> dict:
+    """Copy of a built workspace with every binned sample's nominal yields multiplied by ``k``.
+
+    The Up/Dn templates are stored as ratios and are left as they are, so this is a pure
+    sample-size (luminosity) change: the total expected rate becomes ``k`` times the nominal one,
+    with the same composition and shape. Unlike ``sbi_parametric_model.throw_toy(..., scale=k)``,
+    which scales only the thrown toy, a model built from the scaled workspace also *expects* the
+    scaled yields, so fits to toys thrown from it stay correctly specified.
+
+    Parameters
+    ----------
+    workspace : dict
+        Workspace dictionary, as returned by :meth:`WorkspaceBuilder.build`. Not modified.
+    k : float
+        Yield scale factor.
+
+    Returns
+    -------
+    dict
+        The scaled copy.
+
+    Raises
+    ------
+    ValueError
+        If the workspace has an unbinned channel (its event weights are not scaled here).
+    """
+    ws = copy.deepcopy(workspace)
+    for channel in ws["channels"]:
+        if channel["type"] != "binned":
+            raise ValueError(f"Only binned channels can be scaled, got {channel['name']!r} ({channel['type']})")
+        for sample in channel["samples"]:
+            sample["data"] = list(np.asarray(sample["data"], dtype=float) * k)
+    return ws

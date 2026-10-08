@@ -568,13 +568,16 @@ construction_study:
 
 
 # Asymptotic-quantile accuracy vs. sample size (TODO.txt): for a sweep of
-# overall sample-size scale factors (throw_toy's `scale`, a fraction of the
-# nominal dataset size), throws toys at a grid of true (mu_htautau, TES)
-# points and compares each FTS statistic's Monte-Carlo quantile against the
-# eq.-9-style asymptotic plug-in cutoff, tracking relative MSE vs. sample
-# size for every (std, df) focus from the exploration above. See
-# study_fts_quantile_sample_size.py.
-sample_size_study:
+# overall sample-size scale factors (every binned yield of the histogram
+# workspace scaled by `scale`, a fraction of the nominal dataset size), throws
+# toys at a grid of true (mu_htautau, TES) points and compares each FTS
+# statistic's Monte-Carlo quantile against the eq.-9 plug-in cutoff (exact
+# binned-model Fisher information), tracking relative MSE vs. sample size for
+# every (std, df) focus from the exploration above. See
+# scripts/asymptotic/sample_size_scaling.py. Outputs from before the model was
+# scaled with the data (and J was estimated from LRS interval lengths) are in
+# output/archive/sample_size_study_archive_pre_scaled_model/.
+sample_size_scaling_study:
   histogram_fit_config: "./config_fit_histogram.yml"
   measurement: "higgs_tautau_signal_strength"
   seed: 314
@@ -706,6 +709,6 @@ sample_size_study:
           mu: 1.0
           sigma: 1.0
   output:
-    results_path: "./output/sample_size_study/sample_size_results.csv"
-    plots_dir: "./output/plots/sample_size_study"
+    results_path: "./output/sample_size_scaling_study/sample_size_results.csv"
+    plots_dir: "./output/plots/sample_size_scaling_study"
 

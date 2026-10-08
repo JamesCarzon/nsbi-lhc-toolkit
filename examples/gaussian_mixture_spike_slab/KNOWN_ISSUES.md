@@ -5,7 +5,7 @@ toolkit-level fixes inherited unchanged from the parent example (pool
 depletion in `throw_toy`, the K-normalization bug, the `nu`/`nu_pull`
 Gaussian-constraint reparametrization, the NormPlusShape interpolation NaN
 issue, the NSBI Migrad-blowup-at-boundaries fix), see
-[`../gaussian_mixture/KNOWN_ISSUES.md`](../gaussian_mixture/KNOWN_ISSUES.md)
+[`../../examples_archive/gaussian_mixture/KNOWN_ISSUES.md`](../../examples_archive/gaussian_mixture/KNOWN_ISSUES.md)
 -- all of it applies here too via the shared `nsbi_common_utils` toolkit.
 
 ## Boundary-driven 1-sigma coverage miscalibration (motivating this variant)

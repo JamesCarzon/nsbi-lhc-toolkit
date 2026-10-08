@@ -41,6 +41,10 @@ from catboost import CatBoostRegressor
 import nsbi_common_utils
 from nsbi_common_utils.trunct import trunct
 from nsbi_common_utils.quantile_regression import train_qr_algorithm, _select_n_jobs
+import sys
+# Shared modules (toy_study, ...) live one level up, in scripts/.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
 from toy_study import load_statistics_config
 
 hep.style.use(hep.style.ATLAS)
