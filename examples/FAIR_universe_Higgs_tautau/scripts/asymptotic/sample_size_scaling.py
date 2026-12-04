@@ -26,6 +26,11 @@ Tracks the set-level relative MSE mean((Q_MC - Q_eq9)^2) / mean(Q_MC^2)
 function of sample size, for every FTS focus config from
 solve_focus_scales.py / config.pipeline.yaml, and plots the result as a
 (std x df) grid of RelMSE-vs-sample-size curves.
+
+Also records, per toy and FTS statistic, the Asimov-width cutoff C_S ("New cutoff" note,
+asymptotics.fts_cutoffs_asimov) at both levels and log s_A, at the truth and at (mu0,
+nuisances_hat(mu0)) (columns cutoff_comparison.asimov_column(...) and {name}_log_sa_{hat,true}). Its
+RelMSE uses C_S at the truth, and is drawn next to Q_eq9's in the figure.
 """
 import os
 
@@ -52,7 +57,7 @@ from concurrent.futures import as_completed
 from multiprocessing import Manager
 from scipy import stats
 
-from nsbi_common_utils import asymptotics
+from nsbi_common_utils import asymptotics, cutoff_comparison
 from nsbi_common_utils.trunct import trunct
 from nsbi_common_utils.quantile_regression import _select_n_jobs
 import sys
@@ -61,9 +66,10 @@ import sys
 _SCRIPTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path[:0] = [_SCRIPTS_DIR, os.path.join(_SCRIPTS_DIR, "quantile_regression")]
 
-from toy_study import build_model, load_config, append_result_row, load_statistics_config
+from toy_study import (build_model, load_config, append_result_row, load_statistics_config, load_scan_bounds,
+                       check_toy_fit_consistency, SCAN_BOUNDS)
 from train_quantile_regression import _cap_n_jobs_by_memory, _build_statistics
-from perform_construction_study import SCAN_BOUNDS, _init_worker, _MAX_CONCURRENT_BUILDS
+from perform_construction_study import _init_worker, _MAX_CONCURRENT_BUILDS
 from solve_focus_scales import STD_GRID, DF_GRID
 
 jax.config.update("jax_enable_x64", True)
@@ -148,7 +154,7 @@ def _get_cached_model(fit_config_path, measurement, scale):
 def _process_one_toy(scale, mu_true, tes_true, toy_index, rng_seed,
                       fit_config_path, measurement, scan_param, scan_grid,
                       fit_strategy, freeze_params, statistics_cfg,
-                      results_path, fieldnames):
+                      results_path, fieldnames, bounds=SCAN_BOUNDS):
     """One toy at one (scale, mu_true, tes_true) cell: throw it from the
     yield-scaled model, scan every configured statistic in one
     perform_multi_profile_scan call, record each statistic's value at the
@@ -161,6 +167,7 @@ def _process_one_toy(scale, mu_true, tes_true, toy_index, rng_seed,
     true_param_vec = np.array(model["init_values"], dtype=float, copy=True)
     true_param_vec[model["idx_mu"]] = mu_true
     true_param_vec[model["idx_tes"]] = tes_true
+    check_toy_fit_consistency(model, true_param_vec, freeze_params, bounds)
 
     rng = np.random.default_rng(rng_seed)
     toy = model["model"].throw_toy(true_param_vec, rng)
@@ -169,7 +176,7 @@ def _process_one_toy(scale, mu_true, tes_true, toy_index, rng_seed,
     scan_points, stat_values, rmle = model["inference"].perform_multi_profile_scan(
         parameter_name=scan_param, grid=scan_grid, fit_strategy=fit_strategy,
         freeze_params=freeze_params, statistics=statistics, return_rmle=True,
-        bounds=SCAN_BOUNDS)
+        bounds=bounds)
 
     idx = int(np.argmin(np.abs(scan_points - mu_true)))
     theta_hat = np.array([rmle[name][idx] for name in model["list_params"]])
@@ -180,17 +187,29 @@ def _process_one_toy(scale, mu_true, tes_true, toy_index, rng_seed,
            "log_je": log_je}
     for name, values in stat_values.items():
         row[f"{name}_at_null"] = float(values[idx])
+    # C_S at (mu0, nuisances_hat(mu0)) and at the truth: rows 0 and 1.
+    fts = {name: f for name, f in statistics.items() if f is not None}
+    cs, details, _ = asymptotics.fts_cutoffs_asimov(
+        model["model"], np.stack([theta_hat, true_param_vec]), scan_grid, fts,
+        [lvl["alpha"] for lvl in ALPHA_LEVELS], model["idx_mu"], bounds=bounds, return_details=True)
+    for name in fts:
+        for j, point in enumerate(("hat", "true")):
+            row[f"{name}_log_sa_{point}"] = float(np.log(details[name]["s_A"][j]))
+            for lvl in ALPHA_LEVELS:
+                row[cutoff_comparison.asimov_column(name, lvl["sigma"], point)] = float(cs[lvl["alpha"]][name][j])
     append_result_row(results_path, row, fieldnames)
 
 
 CHI2_CRIT = {1: 1.0, 2: 4.0}
+ALPHA_LEVELS = [{"sigma": sigma, "alpha": float(stats.chi2.cdf(c, 1))} for sigma, c in CHI2_CRIT.items()]
 
 
 def compute_relmse(df, statistics_cfg):
-    """Per (scale, name) set-level relative MSE, pooled over the true
+    """Per (scale, name, method) set-level relative MSE, pooled over the true
     (mu, TES) grid and both confidence levels -- mirrors the toy validation
     script's set_level_rel_mse: Q crosses 0 so a pointwise ratio isn't
-    meaningful, only the pooled ratio of MSEs is."""
+    meaningful, only the pooled ratio of MSEs is. Methods: "A" (Q_eq9) and,
+    where the toys have the columns, "S" (C_S at the truth)."""
     fts_names = [name for name in statistics_cfg if name != "LRS"]
     rows = []
     for scale, df_scale in df.groupby("scale"):
@@ -199,7 +218,8 @@ def compute_relmse(df, statistics_cfg):
 
         for name in fts_names:
             focus = trunct(**statistics_cfg[name])
-            sq_errs, mc_sqs = [], []
+            has_cs = all(cutoff_comparison.asimov_column(name, sigma, "true") in df_scale for sigma in CHI2_CRIT)
+            sq_errs, cs_sq_errs, mc_sqs = [], [], []
             for (mu_true, tes_true), group in cell:
                 f0 = focus.pdf(mu_true)
                 for sigma, chi2_crit in CHI2_CRIT.items():
@@ -207,9 +227,15 @@ def compute_relmse(df, statistics_cfg):
                     q_eq9 = chi2_crit + np.log(2 * np.pi) - log_je.loc[(mu_true, tes_true)] + 2 * np.log(f0)
                     sq_errs.append((q_mc - q_eq9) ** 2)
                     mc_sqs.append(q_mc ** 2)
-            rel_mse = float(np.mean(sq_errs) / np.mean(mc_sqs))
+                    if has_cs:
+                        q_cs = float(group[cutoff_comparison.asimov_column(name, sigma, "true")].iloc[0])
+                        cs_sq_errs.append((q_mc - q_cs) ** 2)
             std, df_focus = _parse_name(name)
-            rows.append({"scale": scale, "name": name, "std": std, "df": df_focus, "rel_mse": rel_mse})
+            rows.append({"scale": scale, "name": name, "std": std, "df": df_focus, "method": "A",
+                         "rel_mse": float(np.mean(sq_errs) / np.mean(mc_sqs))})
+            if has_cs:
+                rows.append({"scale": scale, "name": name, "std": std, "df": df_focus, "method": "S",
+                             "rel_mse": float(np.mean(cs_sq_errs) / np.mean(mc_sqs))})
     return pd.DataFrame(rows)
 
 
@@ -220,8 +246,13 @@ def make_figure(relmse, out_path):
     for r, std in enumerate(STD_GRID):
         for c, df_focus in enumerate(DF_GRID):
             ax = axes[r, c]
-            sel = relmse[(relmse["std"] == std) & (relmse["df"] == df_focus)].sort_values("scale")
-            ax.plot(sel["scale"], sel["rel_mse"], color="tab:blue", marker="o", markersize=3)
+            for method, label in (("A", r"$Q_{eq9}$ ($C_A$)"), ("S", r"$C_S$ (Asimov width)")):
+                sel = relmse[(relmse["std"] == std) & (relmse["df"] == df_focus)
+                             & (relmse["method"] == method)].sort_values("scale")
+                if len(sel):
+                    style = cutoff_comparison.METHOD_STYLE[method]
+                    ax.plot(sel["scale"], sel["rel_mse"], color=style["color"], linestyle=style["linestyle"],
+                            marker="o", markersize=3, label=label)
             ax.set_xscale("log")
             ax.set_yscale("log")
             if r == 0:
@@ -230,7 +261,10 @@ def make_figure(relmse, out_path):
                 ax.set_ylabel(f"std={std}\nRelMSE", fontsize=9)
             if r == len(STD_GRID) - 1:
                 ax.set_xlabel("sample-size scale", fontsize=9)
-    fig.suptitle(r"Relative MSE of $Q_{eq9}$ vs. $Q_{MC}$ vs. sample size (Higgs-tautau)", fontsize=12)
+    fig.suptitle(r"Relative MSE of asymptotic cutoffs vs. $Q_{MC}$ vs. sample size (Higgs-tautau)", fontsize=12)
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    if handles:
+        fig.legend(handles, labels, loc="upper right", fontsize=9, frameon=False)
     fig.tight_layout()
     fig.savefig(out_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
@@ -240,6 +274,8 @@ def make_figure(relmse, out_path):
 def main():
     args = parse_args()
     config_workflow = load_config(args.config)["sample_size_scaling_study"]
+    bounds = load_scan_bounds(load_config(args.config)["construction_study"])
+    logger.info(f"Profile bounds: {bounds}")
 
     seed = config_workflow["seed"]
     n_toys = args.n_toys if args.n_toys is not None else config_workflow["n_toys"]
@@ -277,6 +313,11 @@ def main():
     completed = load_completed(results_path)
     fieldnames = ["scale", "mu_true", "tes_true", "toy_index", "log_je"] + \
         [f"{name}_at_null" for name in statistic_names]
+    for name, focus in statistics_cfg.items():
+        if focus is not None:
+            fieldnames += [f"{name}_log_sa_hat", f"{name}_log_sa_true"] + [
+                cutoff_comparison.asimov_column(name, lvl["sigma"], point)
+                for point in ("hat", "true") for lvl in ALPHA_LEVELS]
 
     logger.info(f"Grid: {len(scales)} scales x {len(grid_points)} (mu,TES) points x {n_toys} toys "
                 f"= {n_total} total toys")
@@ -316,7 +357,7 @@ def main():
                     _process_one_toy, scale, mu_true, tes_true, toy_index, rng_seed,
                     fit_config_path, measurement, scan_param, scan_grid,
                     fit_strategy, freeze_params, statistics_cfg,
-                    results_path, fieldnames,
+                    results_path, fieldnames, bounds,
                 )
                 for scale, mu_true, tes_true, toy_index, rng_seed in tasks
             ]

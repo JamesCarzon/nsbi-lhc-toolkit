@@ -112,29 +112,67 @@ from this directory. Scripts are grouped as:
 - `scripts/`: the common pipeline (data loading, preprocessing, NRE/systematics training,
   evaluation, fits, `toy_study.py`) and shared modules (`toy_study.py`, `solve_focus_scales.py`
   for the FTS focus grid, `utils.py`).
-- `scripts/quantile_regression/`: critical values from quantile regression: QR training
-  (`launch_qr_shards.sh` / `merge_qr_shards.py` to shard sample generation across hosts), the
-  construction study (`run_construction_study.py`), and the focus-grid plots.
-- `scripts/asymptotic/`: the same questions answered with asymptotic formulas (Wilks for LRS, the
-  eq. 9 plug-in with the exact binned-model Fisher information for FTS,
-  `nsbi_common_utils.asymptotics`) instead of QR:
-  - `run_sample_size_scaling.py` (wrapping `sample_size_scaling.py`): formula vs. Monte Carlo
-    cutoffs as a function of sample size (`sample_size_scaling_study` config block), and
-    `plot_qr_vs_formula_error.py` to add the nominal-scale QR to that comparison;
-  - `run_construction_study.py` (wrapping `construction_study.py`): the construction study with
-    formula cutoffs, paired toy by toy with the QR run (reads the `construction_study` block;
-    outputs get an `_asymptotic` suffix). `--approximation product` uses the Gaussian-product
-    cutoff C_B (`asymptotics.fts_cutoff_gaussian_product`) instead of the wide-focus C_A
-    (`_asymptotic_product` outputs); `--approximation wide product` computes both from one scan per
-    toy. `--yield_scale k` scales every histogram yield by k (`_x{k}` outputs; the toys are the QR
-    run's, scaled).
-  - `compare_construction.py`: collects every QR / C_A / C_B construction summary at every scale into
-    `output/construction_study/construction_comparison.csv` and draws coverage and interval length
-    vs. true mu (per scale) and vs. scale in `output/plots/construction_comparison/`.
-  - `make_core_figures.py`: the core results figures -- the construction study's coverage and
-    interval-length boxplots with C_B cutoffs, one directory per sample-size scale, in
-    `output/figures/construction_C_B/k{scale}/` (`paired/`: LRS vs. each FTS focus). Reads only the
-    C_B construction summaries, so it reruns in seconds.
+- `scripts/quantile_regression/`: critical values from quantile regression:
+  - QR training, `run_train_quantile_regression.py` (wrapping `train_quantile_regression.py`);
+  - `launch_qr_shards.sh` / `merge_qr_shards.py`, which shard sample generation across hosts. Each
+    host has its own seed and `--n_jobs` in the script's `HOSTS` list;
+  - the construction study, `run_construction_study.py`;
+  - the focus-grid plots.
+- `scripts/asymptotic/`: the same questions answered with asymptotic cutoffs (`nsbi_common_utils.asymptotics`)
+  instead of QR. Wilks is used for the LRS, and the Asimov-width cutoff C_S for the FTS. C_S follows the
+  "New cutoff" note: the likelihood width is calibrated on the Asimov data at the plug-in point, rather
+  than taken from the Fisher information. It has a closed form (eq. (1)) for Gaussian foci and an exact
+  numerical quantile for the Student-t foci.
+
+  Since 2026-10-14, C_S is the only asymptotic FTS cutoff reported. Every study runs at the nominal
+  sample size (x1).
+  - `run_construction_study.py` (wrapping `construction_study.py`): the construction study with these
+    cutoffs, paired toy by toy with the QR run. It reads the `construction_study` block and writes
+    `_asymptotic_asimov` outputs. C_S costs about 24 s per toy on top of a ~2 s scan (FAIR).
+    - `--approximation wide` / `product` still compute the older C_A / C_B. They cost about 0.02 s per
+      toy, but are no longer reported.
+    - `--yield_scale` still exists but is not used: it must stay at 1.
+  - `--scan_bounds NAME=LO,HI` (both construction studies) overrides the config's
+    `construction_study.scan_bounds` for the scan and the Asimov profile, with outputs suffixed by the
+    override (e.g. `_bTES-3to3`). `--cells MU,TES ...` runs only some
+    grid points, with the full grid's toy seeds, so its toys stay paired with a full run. The summaries
+    now also split each statistic's misses into `_miss_below` and `_miss_above`.
+  - `run_diagnose_location_bias.py` (wrapping `diagnose_location_bias.py`): a spot check, not part
+    of the pipeline. On the cells given with `--cells MU,TES ...` (with `--n_toys`, `--focus`,
+    `--closure_mu` and `--output_dir`), it runs a bounded unconditional fit on the construction study's
+    own toys (paired seed by seed). Per cell it reports:
+    - the mean pull (mu_hat - mu*)/s_F;
+    - the TES bias;
+    - the fraction of fits with TES on a bound;
+    - the C_S run's miss split.
+
+    It also checks Asimov closure (the fit on the Asimov counts returns the truth; lam_fA < 0; s_A is
+    not at the edge of its search range). Outputs go to `output/location_bias/` by default.
+  - `compare_construction.py`: collects the QR and C_S construction summaries into
+    `output/construction_study/construction_comparison.csv`, and draws coverage and interval length vs.
+    true mu in `output/plots/construction_comparison/`.
+  - `make_core_figures.py`: the core results figures, i.e. the construction study's coverage and
+    interval-length boxplots with C_S cutoffs, in `output/figures/construction_C_S/` (`paired/`: LRS
+    vs. each FTS focus). It reads only the C_S summary, so it reruns in seconds.
+- `scripts/run_qr_size_vs_asymptotic.py` (wrapping `qr_size_vs_asymptotic.py`; config `qr_size_study`):
+  QR vs. Asimov-width cutoff estimation as a function of QR training-set size, at the nominal sample
+  size. It has three stages:
+  - `mc`: high-statistics MC critical values at each true (mu, TES);
+  - `qr`: QR trained on log-spaced subsamples of the QR pool, with several replicates per size;
+  - `plot`: the relative error of each QR size, and of Wilks / C_S, against the MC values.
+
+  The `mc` stage needs no QR pool, so it can run in parallel with pool generation.
+- `scripts/run_iqn_size_vs_asymptotic.py` (wrapping `iqn_size_vs_asymptotic.py`; config `iqn_size_study`):
+  the same study with an implicit quantile network (IQN) in place of CatBoost. It uses the same pool
+  subsamples and the MC truth from the `mc` stage above. It has three stages:
+  - `tune`: hyperparameters selected per (size, statistic) by held-out pinball loss;
+  - `fit`: the tuned IQN and its ablation arms (untuned, quantile-Huber loss, held-out early stopping,
+    non-crossing head, seed ensemble, one network shared by all statistics) at every (size, replicate);
+  - `plot`: errors against MC, compared with CatBoost (default and CV-tuned) and Wilks / C_S, plus a
+    paired ablation table and figures.
+
+  Use `--device cuda` with `--n_jobs 1` on a GPU, or `--n_jobs N` on CPU. Split runs across hosts with
+  `--sizes` / `--part`.
 
 Superseded runs (every earlier `*_archive_*` output and plot directory) are kept under
 `output/archive/`, with their original relative paths.
@@ -142,22 +180,44 @@ Superseded runs (every earlier `*_archive_*` output and plot directory) are kept
 Anything that fans out over loky workers with a per-worker model cache is launched through its
 `run_*.py` wrapper, never as `__main__` (see `scripts/quantile_regression/run_construction_study.py`).
 
+**Model settings since 2026-10-14** (earlier results: `output/archive/*_archive_20261014_tes_bounds/` and
+`*_archive_20261008_pre_unconstrained_asimov/`; see the MANIFESTs there).
+- **Constraints:** `config_fit_histogram.yml` sets `ConstrainNuisances: false`, so there are no
+  Gaussian(0, 1) penalties on the NormPlusShape nuisances.
+- **JES** is not fitted: unconstrained, its std is about 1.5 pulls. It is held at nominal in both the
+  toys and the fit, and dropped from `ParametersToFit`.
+- **TES** is the only shape nuisance, with std 0.29 at nominal.
+- **Profile bounds:** `construction_study.scan_bounds` sets TES in [-2, 2]. Every scan, unconditional
+  fit and Asimov profile uses these bounds, in the construction, QR-training and QR-size studies
+  (`toy_study.load_scan_bounds`).
+- **True TES:** {-0.9, 0, 0.9} in the construction and QR-size grids. The QR training prior
+  is TES ~ U[-2, 2], so the QR feature TES_hat(mu) stays inside its training domain.
+- **Per-toy check:** every toy is checked for a parameter that is varied but frozen, or a true value
+  outside its bounds, and the scripts warn when a true value lies on a bound
+  (`toy_study.check_toy_fit_consistency`).
+- **NSBI:** the NSBI fit config is unchanged.
+
+Why the true values stay inside the bounds and off the template nodes: until 2026-10-13, true TES was
++-1 with bounds [-1, 1]. TES_hat was then clamped in about half of the toys, which shifted mu_hat by
+0.2-0.3 s.e. and narrowed the Asimov width on one side. The LRS hid this, since its acceptance region
+is symmetric. The gFTS, effectively one-sided far from its focus, lost or gained up to about 19 pp of
+coverage. With bounds [-2, 2] one cell still fell short (mu* = 1.5, TES* = -1: gFTS 0.632), but it
+covered 0.681 at TES* = -0.9. The template interpolation is not smooth at the |TES| = 1 node. Details
+and data: `output/archive/MANIFEST_20261014.md`.
+
 ### Differences from gaussian_mixture_spike_slab
 
 Same pipeline shape and the same 17 statistics (LRS + 16 FTS focus configs); these differ:
 
 - **QR models**: one CatBoost `MultiQuantile` model per statistic here; one single-quantile model
   per (statistic, level) there, after it found the shared splits under-fit the 1-sigma quantile.
-- **Nuisance bounds**: `SCAN_BOUNDS` (TES, JES in [-1, 1]) are applied in the construction study
-  but *not* in QR training, so the QR is trained on unbounded fits and applied to bounded ones.
-  The spike-slab example bounds both. Aligning them needs a QR retrain.
-- **Scan grids**: QR is trained on a 76-point scan of [-1, 5] (the statistic is taken at the scan
-  point nearest the true mu, up to 0.04 away) and the construction uses 301 points. The spike-slab
+- **Nuisance bounds**: TES in [-2, 2] (`construction_study.scan_bounds`), applied in QR training as well
+  as in the construction study, as the spike-slab example also does.
+- **Scan grids**: QR is trained on a 121-point scan of [-1, 5] (spacing 0.05; the statistic is taken at
+  the scan point nearest the true mu) and the construction uses 301 points. The spike-slab
   example uses 201 for both.
 - **QR features**: (mu, TES) only; JES is profiled but neither varied in training nor a feature.
-- **Options only there**: `--model nsbi`, `--yield_scale` for QR training and the QR construction
-  study (here only the asymptotic construction study has it), and construction sharding.
-- **Sample-size study**: here, relative scales 1.0-0.1 comparing MC against C_A only, with a
-  separate QR comparison (not rerun since its fixes). The spike-slab example has the full cutoff
-  comparison (C_A and C_B vs. MC and QR, yield scales 1/16-8, realised coverage, analysis in
-  `nsbi_common_utils.cutoff_comparison`), which this example can adopt with its own toy table.
+- **Options only there**: `--model nsbi` and construction sharding.
+- **Sample size**: fixed at the nominal size (x1) here. The sample-size scaling study was retired on
+  2026-10-14, and its partial rerun is archived. The QR-size study (`qr_size_vs_asymptotic.py`)
+  compares QR with C_S at that size.

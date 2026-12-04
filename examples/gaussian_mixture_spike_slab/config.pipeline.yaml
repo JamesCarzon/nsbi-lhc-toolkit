@@ -203,7 +203,7 @@ train_quantile_regression:
     scan_range: [-1.0, 5.0]  # must move with priors.mu above -- nullHypothesis snaps to
                               # the nearest scan-grid point, so a mismatched range would
                               # silently clamp samples to the wrong point.
-    scan_size: 201  # increased from 101 -- see KNOWN_ISSUES.md's scan-resolution diagnostic.
+    scan_size: 121  # spacing 0.05, so qr_size_study's true mu grid 0, 0.3, ..., 3 is on it (2026-10-08); was 201 (KNOWN_ISSUES.md's scan-resolution diagnostic).
     # Same focus grid as FAIR_universe_Higgs_tautau (its scripts/solve_focus_scales.py): target
     # (untruncated) std in {0.125, 0.25, 0.5, 1.0} x df in {5, 10, 20, inf}, with the Student-t
     # scale solved from std and df; all centred at mu=1 on [-1, 5]. LRS + 16 FTS = 17 statistics.
@@ -363,7 +363,9 @@ construction_study:
     scan_parameter: "mu"
     scan_range: [-1.0, 5.0]  # must match train_quantile_regression's scan_range --
                              # same trained QR model files get loaded here.
-    scan_size: 201  # must match train_quantile_regression's scan_size.
+    scan_size: 201  # must match train_quantile_regression's scan_size for the QR construction study.
+                    # NOTE (2026-10-08): QR's grid is now 121; the asymptotic construction
+                    # rerun used 201. Set to 121 before rerunning QR construction.
     # Must match train_quantile_regression's statistics exactly (same names ->
     # same trained QR model files get loaded here).
     statistics:
@@ -515,7 +517,7 @@ qr_sample_size_study:
   test_statistics:
     scan_parameter: "mu"
     scan_range: [-1.0, 5.0]    # must match train_quantile_regression's scan_range.
-    scan_size: 201             # must match train_quantile_regression's scan_size.
+    scan_size: 121             # must match train_quantile_regression's scan_size.
     statistics:
       - name: "LRS"
         focus: null
@@ -527,6 +529,125 @@ qr_sample_size_study:
   output:
     results_path: "./output/qr_sample_size_study/mse_results.csv"
     plots_dir: "./output/plots/qr_sample_size_study"
+
+
+# QR training size vs. the asymptotic cutoffs (scripts/qr_size_vs_asymptotic.py), at yield scale 1:
+# MC critical values at a grid of true (mu, nu) as ground truth, Wilks (LRS) and the Asimov-width C_S
+# (FTS) as fixed estimates, QR trained on log-spaced subsamples of train_quantile_regression's pool
+# (several replicates per size). Statistics, scan grid, bounds and levels are train_quantile_regression's.
+qr_size_study:
+  seed: 31
+  n_jobs: 16
+  n_boot: 200
+  mc:
+    seed: 4242
+    n_toys: 5000            # per cell
+    grid:
+      mu: [0.0, 0.3, 0.6, 0.9, 1.2, 1.5, 1.8, 2.1, 2.4, 2.7, 3.0]   # must be scan-grid points (checked at startup)
+      nu: [-0.5, 0.0, 0.5]
+  # 400k-sample pool for the sweep (2026-10-14): train_quantile_regression's 100k pool (samples.csv, seed
+  # 123) plus shards 1-5 (seeds 4001-4005: 90k, 55k, 55k, 50k, 50k; same prior and bounds), merged with
+  # merge_qr_shards.py. The trained QR models stay those of the 100k pool.
+  pool_path: "./output/train_quantile_regression/samples_400k.csv"
+  # Explicit sizes so the sweep can be extended without refitting: the 1k-100k log grid (8 points) + 200k-400k.
+  # Replicates draw n samples from the pool, so at 200k-400k they overlap heavily (400k: all identical data).
+  sizes: [1000, 1931, 3728, 7197, 13895, 26827, 51795, 100000, 200000, 300000, 400000]
+  # Hyperparameter selection for --cv runs (2026-10-14): per (size, statistic[, level]), 5-fold CV pinball loss
+  # on replicate 0's training set over n_iter random candidates (drawn once with seed, shared by every size);
+  # the chosen settings are used for all n_reps replicates of that size. Default runs use CatBoost's defaults
+  # (depth 6, 1000 trees, learning rate 0.03).
+  cv:
+    n_iter: 10
+    n_folds: 5
+    seed: 7
+    params:
+      depth: {choice: [4, 6, 8]}
+      learning_rate: {loguniform: [0.01, 0.3]}
+      iterations: {choice: [500, 1000, 2000, 4000]}
+      l2_leaf_reg: {loguniform: [1, 10]}
+  n_reps: 5
+  output:
+    mc_path: "./output/qr_size_study/mc_truth.csv"
+    predictions_path: "./output/qr_size_study/predictions.csv"
+    error_path: "./output/qr_size_study/qr_size_error.csv"
+    plots_dir: "./output/plots/qr_size_study"
+
+
+# IQN counterpart of qr_size_study (scripts/run_iqn_size_vs_asymptotic.py; nsbi_common_utils.iqn_size_study):
+# an implicit quantile network f(theta, tau) per statistic, on the same pool subsamples (qr_size_study's seed,
+# sizes, n_reps, pool_path) and scored against the same MC truth (qr_size_study.output.mc_path, so run that
+# script's mc stage first). Stages tune -> fit -> plot. Hyperparameters are tuned per (size, statistic) by
+# random search (cv) on replicate 0's training set, early-stopped on held-out pinball loss at the alpha levels;
+# the tuned training length (epochs) is reused when refitting on all n rows. Ablation arms (one change each
+# from the tuned baseline, paired on identical training sets): untuned (defaults, fixed untuned_steps),
+# huber (quantile-Huber loss), holdout_es (val_frac held out for early stopping instead of the refit),
+# monotone (non-crossing head), ensemble (n_ensemble seeds averaged), shared (one network for all statistics).
+iqn_size_study:
+  device: auto                # auto | cpu | cuda[:N]; --device overrides
+  n_jobs: 1                   # 1 = in-process (GPU); >1 = CPU workers, one torch thread each
+  n_reps: 1                   # one replicate per size (2026-10-27); overrides qr_size_study.n_reps (5)
+  defaults:                   # IQNRegressor arguments; also the untuned arm's settings
+    depth: 3
+    width: 128
+    embed_dim: 64
+    dropout: 0.0
+    lr: 1.0e-3
+    weight_decay: 1.0e-5
+    batch_size: 1024          # capped at the training-set size
+    n_tau: 16                 # tau ~ U(0, 1) draws per row and batch
+    loss: pinball
+    huber_kappa: 1.0          # standardized-y units (huber arm)
+    max_epochs: 200           # early-stopping budget (tuning, holdout_es)
+    patience: 20              # evaluation rounds (one epoch or eval_steps steps, whichever is longer)
+    eval_steps: 200
+    min_steps: 2000           # floor on gradient steps, so small n still trains
+    untuned_steps: 20000
+    n_ensemble: 5
+  cv:
+    n_iter: 20                # + the defaults as candidate 0
+    n_folds: 1                # 1 = one val_frac holdout; >1 = K-fold
+    val_frac: 0.2
+    seed: 7
+    params:
+      depth: {choice: [2, 3, 4]}
+      width: {choice: [64, 128, 256]}
+      embed_dim: {choice: [32, 64]}
+      lr: {loguniform: [3.0e-4, 3.0e-3]}
+      weight_decay: {loguniform: [1.0e-6, 1.0e-3]}
+      batch_size: {choice: [256, 1024, 4096]}
+      n_tau: {choice: [8, 32]}
+      dropout: {choice: [0.0, 0.1]}
+  # 2026-10-27: LRS and two Student-t (df 5) focus statistics only, and no ensemble arm (was every statistic, all arms).
+  statistics: [LRS, FTS_std0.5_df5, FTS_std1.0_df5]
+  arms: [baseline, untuned, huber, holdout_es, monotone, shared]
+  output:
+    tuning_path: "./output/iqn_size_study/iqn_tuning.csv"
+    predictions_path: "./output/iqn_size_study/iqn_predictions.csv"
+    fit_log_path: "./output/iqn_size_study/iqn_fit_log.csv"
+    error_path: "./output/iqn_size_study/iqn_size_error.csv"
+    plots_dir: "./output/plots/iqn_size_study"
+
+
+# Plain MC vs. the asymptotic cutoffs at one parameter point (scripts/run_mc_point_vs_asymptotic.py;
+# nsbi_common_utils.mc_point_study), 2026-10-28: how many toys at the point does the empirical quantile need
+# before it is a more accurate cutoff than Wilks (LRS) / C_S (FTS)? Toys are thrown exactly as the QR-size MC
+# truth, in parts (one per host: own --seed, --part); errors use each subsample's left-out remainder as the
+# reference. Start at 100k toys; add parts if the crossovers are unresolved.
+mc_point_study:
+  # Points run so far (each in its own mc_dir; the plot stage checks every row was thrown at `point`):
+  #   mu = 1, nominal nuisance -> ./output/mc_point_study/ (2026-10-28, 100k toys; no bias resolved)
+  #   mu = 0, nominal nuisance -> ./output/mc_point_study/mu0_nominal/ (2026-10-28, 100k toys, seeds 9200-9206;
+  #     extended 2026-10-29 to ~1M with parts x*, seeds 9220+, to resolve LRS at 2 sigma; 100k results kept in
+  #     mc_point_crossover_100k.csv)
+  point: {mu: 0.0, nuisance: nominal}   # nominal = the model's nominal nuisance value, or a number
+  n_toys: 1000000                       # target total over all parts (bookkeeping for the launch script)
+  seed: 9100                            # per-part seeds: seed + part index (launch script)
+  statistics: [LRS, FTS_std0.5_df5, FTS_std1.0_df5]
+  m_grid: {min: 100, max: 200000, num: 20}  # R = min(500, N // m) disjoint subsamples per size
+  n_boot: 500
+  output:
+    mc_dir: "./output/mc_point_study/mu0_nominal/"
+    plots_dir: "./output/plots/mc_point_study/mu0_nominal"
 
 
 # Cutoff comparison vs. sample size (scripts/asymptotic/run_sample_size_scaling.py): for each yield

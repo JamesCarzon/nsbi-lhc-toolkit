@@ -29,6 +29,12 @@ with the focus moment-matched to a Gaussian). Several can be given: each toy is 
 every approximation's intervals are built from that scan and written to its own outputs (each
 resumed independently). Non-default approximations write to "_asymptotic_{approximation}" paths
 instead of "_asymptotic".
+
+"asimov" is C_S, the Asimov-width cutoff ("New cutoff" note; asymptotics.fts_cutoffs_asimov): per scan
+point mu_i, the profile KL K(mu) of the Asimov data at theta_hat(mu_i) (profiled within SCAN_BOUNDS,
+like the observed scan) gives the Asimov FTS lam_fA on the scan grid, the Asimov width s_A solves
+T_s(mu_i; 0) = lam_fA, and the cutoff is the quantile of T_{s_A}(mu_i; Z): closed form (eq. (1)) for a
+Gaussian (df = inf) focus, exact grid computation for the Student-t foci. LRS stays Wilks.
 """
 
 import os
@@ -74,6 +80,7 @@ import gmm_analytic
 logger = logging.getLogger(__name__)
 
 QR_COLOR = "#52514e"
+APPROXIMATION_LABEL = {"wide": "$C_A$", "product": "$C_B$", "asimov": "$C_S$"}
 FORMULA_COLOR = "#2a78d6"
 
 
@@ -90,8 +97,9 @@ def parse_args():
                         help="Multiply every histogram yield by this factor (sample size 1050 * yield_scale); "
                              "outputs get an '_x{yield_scale}' suffix, and the QR comparison uses the QR "
                              "models trained at the same yield scale.")
-    parser.add_argument("--approximation", choices=["wide", "product"], nargs="+", default=["wide"],
-                        help="FTS cutoff(s): wide-focus C_A (default) and/or Gaussian-product C_B. Several "
+    parser.add_argument("--approximation", choices=["wide", "product", "asimov"], nargs="+", default=["wide"],
+                        help="FTS cutoff(s): wide-focus C_A (default), Gaussian-product C_B and/or Asimov-width "
+                             "C_S. Several "
                              "are computed from the same scan per toy, each written to its own outputs.")
     parser.add_argument("--plot_only", action="store_true",
                         help="Only redo the summaries, boxplots and cutoff comparison from the results CSV.")
@@ -129,10 +137,14 @@ def _focus_moments(focus):
     return _focus_moments_cache[key]
 
 
-def asymptotic_crit(model, theta_hat, scan_grid, statistics, alpha, approximation="wide"):
+def asymptotic_crit(model, theta_hat, scan_grid, statistics, alpha, approximation="wide", nodes=None):
     """{name: critical value at every scan point} at level alpha. theta_hat: (n_scan, P) restricted
     MLE of all parameters (ordered as model["list_params"]) at each scan point. FTS cutoffs use the
-    wide-focus (C_A) or Gaussian-product (C_B) approximation."""
+    wide-focus (C_A), Gaussian-product (C_B) or Asimov-width (C_S) approximation. For C_S, ``nodes`` is
+    the observed statistic's scan grid (the quadrature nodes; default ``scan_grid``), and ``scan_grid``
+    the tested points, which must match theta_hat's rows."""
+    if approximation == "asimov":
+        return asimov_crit(model, theta_hat, scan_grid if nodes is None else nodes, statistics, [alpha])[float(alpha)]
     log_je = np.log(asymptotics.effective_information(
         asymptotics.expected_information(model["model"], theta_hat), model["idx_mu"]))
     crit = {}
@@ -145,6 +157,14 @@ def asymptotic_crit(model, theta_hat, scan_grid, statistics, alpha, approximatio
             else:
                 crit[name] = asymptotics.fts_cutoff_gaussian_product(alpha, log_je, scan_grid, *_focus_moments(focus))
     return crit
+
+
+def asimov_crit(model, theta_hat, nodes, statistics, alphas):
+    """{alpha: {name: C_S at every row of theta_hat}} (asymptotics.fts_cutoffs_asimov), with the Asimov
+    profile bounded by SCAN_BOUNDS as the observed scan is. K does not depend on alpha, so callers
+    needing several levels should pass them all at once."""
+    return asymptotics.fts_cutoffs_asimov(model["model"], theta_hat, nodes, statistics, alphas,
+                                          model["idx_mu"], bounds=SCAN_BOUNDS)
 
 
 _worker_cache = {}
@@ -190,10 +210,13 @@ def _process_one_toy(mu_true, nu_true, toy_index, rng_seed,
         bounds=SCAN_BOUNDS)
     theta_hat = np.column_stack([rmle[name] for name in model["list_params"]])  # (n_scan, P)
 
+    asimov = (asimov_crit(model, theta_hat, scan_grid, statistics, [lvl["alpha"] for lvl in alpha_levels])
+              if "asimov" in results_paths else None)
     for approximation, results_path in results_paths.items():
         row = {"mu_true": mu_true, "nu_true": nu_true, "toy_index": toy_index}
         for lvl in alpha_levels:
-            crit = asymptotic_crit(model, theta_hat, scan_grid, statistics, lvl["alpha"], approximation)
+            crit = (asimov[float(lvl["alpha"])] if approximation == "asimov" else
+                    asymptotic_crit(model, theta_hat, scan_grid, statistics, lvl["alpha"], approximation))
             for name in statistics:
                 lo, hi, length, covered = _construct_ci(scan_points, stat_values[name], crit[name], mu_true, floor=MU_FLOOR)
                 prefix = f"{name}_{lvl['sigma']}sigma"
@@ -240,7 +263,8 @@ def plot_cutoff_comparison(model, statistics_cfg, alpha_levels, mu_grid, nu_grid
                     theta = np.tile(np.asarray(model["init_values"], float), (len(mu), 1))
                     theta[:, model["idx_mu"]] = mu
                     theta[:, model["idx_nu"]] = gmm_analytic.pull_from_nu(nu)
-                    formula = asymptotic_crit(model, theta, mu, {name: statistics[name]}, lvl["alpha"], approximation)[name]
+                    formula = asymptotic_crit(model, theta, mu, {name: statistics[name]}, lvl["alpha"], approximation,
+                                              nodes=scan_grid)[name]
                     ax.plot(mu, qr.predict(np.column_stack([mu, np.full(len(mu), nu)])), color=QR_COLOR, linewidth=1.0)
                     ax.plot(mu, formula, color=FORMULA_COLOR, linewidth=1.2)
                 ax.set_title(name, fontsize=9)
@@ -251,7 +275,7 @@ def plot_cutoff_comparison(model, statistics_cfg, alpha_levels, mu_grid, nu_grid
                     ax.set_ylabel(f"{lvl['sigma']}$\\sigma$ cutoff", fontsize=9)
             handles = [plt.Line2D([], [], color=QR_COLOR, linewidth=1.0, label=r"QR, one line per true $\nu$"),
                        plt.Line2D([], [], color=FORMULA_COLOR, linewidth=1.2,
-                                  label=r"asymptotic (Wilks / eq. (9)), one line per true $\nu$")]
+                                  label=f"asymptotic (Wilks / {APPROXIMATION_LABEL[approximation]}), one line per true $\\nu$")]
             fig.tight_layout(rect=(0, 0, 1, 1 - 0.9 / fig.get_figheight()))
             fig.suptitle(f"Critical values at {lvl['sigma']}$\\sigma$: asymptotic vs. QR "
                          f"(true $\\nu \\in$ {{{', '.join(f'{nu:g}' for nu in nu_grid)}}})",

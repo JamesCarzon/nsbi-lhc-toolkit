@@ -5,6 +5,7 @@ General:
                               - mu
                               - nu_pull
               POI  : mu
+              ConstrainNuisances : false   # no Gaussian(0, 1) penalty on NormPlusShape parameters
 
 Samples:
     - Name              : pos

@@ -17,7 +17,7 @@ from nsbi_common_utils.trunct import trunct
 # inference.py/sbi_parametric_model.py everywhere. Matches the range chosen
 # in KNOWN_ISSUES.md's proposed fix (exactly the trained interpolation
 # region, no extrapolation).
-CONTOUR_BOUNDS = {"TES": (-1.0, 1.0), "JES": (-1.0, 1.0)}
+CONTOUR_BOUNDS = {"TES": (-1.0, 1.0)}  # JES is not fitted (held at nominal, config_fit_histogram.yml)
 
 # Delta(-2lnL) thresholds for a 2-dof joint confidence region (chi2.ppf at
 # 2 dof): 68% and 95%.

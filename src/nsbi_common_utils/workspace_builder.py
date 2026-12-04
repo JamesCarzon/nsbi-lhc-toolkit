@@ -391,6 +391,10 @@ class WorkspaceBuilder:
         parameters = {"parameters": parameters_list}
         config_dict.update(parameters)
         config_dict.update({"poi": self.config_dict["General"]["Measurement"].get("POI", "")})
+        # Optional; absent means the model's default (Gaussian(0, 1) penalty on NormPlusShape parameters).
+        constrain = self.config_dict["General"]["Measurement"].get("ConstrainNuisances", None)
+        if constrain is not None:
+            config_dict.update({"constrain_nuisances": bool(constrain)})
         measurement.update({"config": config_dict})
         measurements.append(measurement)
         return measurements

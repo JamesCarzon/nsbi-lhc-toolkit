@@ -46,7 +46,8 @@ import sys
 # Shared modules (toy_study, ...) live one level up, in scripts/.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from toy_study import build_model, load_config, append_result_row, load_statistics_config
+from toy_study import (build_model, load_config, append_result_row, load_statistics_config, insert_suffix,
+                       check_toy_fit_consistency, SCAN_BOUNDS, load_scan_bounds)
 from train_quantile_regression import _cap_n_jobs_by_memory, _build_statistics
 
 jax.config.update("jax_enable_x64", True)
@@ -61,13 +62,6 @@ logger = logging.getLogger(__name__)
 
 hep.style.use(hep.style.ATLAS)
 
-# Applied only here (opt-in via inference.perform_profile_scan's `bounds`
-# parameter, default None everywhere else) so the restricted-MLE TES stays
-# inside the QR critical-value models' actual [-1,1] training domain --
-# CatBoost doesn't extrapolate sanely past its training range, and letting
-# RMLE-TES wander unbounded (as it does everywhere else) was empirically
-# confirmed to cause the uneven coverage seen in the first construction run.
-SCAN_BOUNDS = {"TES": (-1.0, 1.0), "JES": (-1.0, 1.0)}
 
 # The scan/QR-training domain is intentionally wider than the physical
 # mu_htautau range (extends to negative mu -- see config.pipeline.yaml's
@@ -97,7 +91,36 @@ def parse_args():
         "--n_jobs", type=int, default=None,
         help="Override the config's n_jobs.",
     )
+    add_bounds_and_cells_args(parser)
     return parser.parse_args()
+
+
+def add_bounds_and_cells_args(parser):
+    """--scan_bounds and --cells, shared with asymptotic/construction_study.py."""
+    parser.add_argument(
+        "--scan_bounds", nargs="+", default=None, metavar="NAME=LO,HI",
+        help="Override the config's scan_bounds per parameter (e.g. TES=-2,2). Outputs get a "
+             "suffix naming the overridden bounds (scan_bounds_suffix).",
+    )
+    parser.add_argument(
+        "--cells", nargs="+", default=None, metavar="MU,TES",
+        help="Only run these (mu_true, TES_true) grid points (e.g. 0.6,-1 1.5,1). Toy seeds are "
+             "still assigned over the full configured grid, so toys stay paired with a full run.",
+    )
+
+
+def scan_bounds_suffix(config_workflow, bounds):
+    """Output-path suffix for bounds that differ from the config's (e.g. "_bTES-2to2"); "" otherwise."""
+    base = load_scan_bounds(config_workflow)
+    return "".join(f"_b{name}{lo:g}to{hi:g}" for name, (lo, hi) in sorted(bounds.items())
+                   if base.get(name) != (lo, hi))
+
+
+def parse_cells(cells):
+    """--cells entries "MU,TES" -> set of (mu, tes) floats; None -> None (all grid points)."""
+    if cells is None:
+        return None
+    return {tuple(float(v) for v in cell.split(",")) for cell in cells}
 
 
 def load_completed(results_path):
@@ -217,7 +240,7 @@ _GC_EVERY_N_TOYS = 5
 def _process_one_toy(mu_true, tes_true, toy_index, rng_seed,
                       fit_config_path, measurement, scan_param, scan_grid,
                       fit_strategy, freeze_params, statistics_cfg, alpha_levels,
-                      qr_models_dir, results_path, fieldnames):
+                      qr_models_dir, results_path, fieldnames, bounds=SCAN_BOUNDS):
     """One toy at one grid point: throw it, scan every configured statistic
     in ONE perform_multi_profile_scan call (shares the restricted-MLE fits
     across all of them -- was 2 full MIGRAD-scan passes per toy for LRS/FTS
@@ -244,6 +267,7 @@ def _process_one_toy(mu_true, tes_true, toy_index, rng_seed,
     true_param_vec = np.array(model["init_values"], dtype=float, copy=True)
     true_param_vec[model["idx_mu"]]  = mu_true
     true_param_vec[model["idx_tes"]] = tes_true
+    check_toy_fit_consistency(model, true_param_vec, freeze_params, bounds)
 
     rng = np.random.default_rng(rng_seed)
     toy = model["model"].throw_toy(true_param_vec, rng)
@@ -252,7 +276,7 @@ def _process_one_toy(mu_true, tes_true, toy_index, rng_seed,
     scan_points, stat_values, rmle = model["inference"].perform_multi_profile_scan(
         parameter_name=scan_param, grid=scan_grid, fit_strategy=fit_strategy,
         freeze_params=freeze_params, statistics=statistics, return_rmle=True,
-        bounds=SCAN_BOUNDS)
+        bounds=bounds)
 
     row = {"mu_true": mu_true, "tes_true": tes_true, "toy_index": toy_index}
     for name in statistic_names:
@@ -325,6 +349,11 @@ def summarize_and_plot(results_path, summary_path, paired_summary_path, plots_di
     FTS/LRS length-ratio summary CSVs, and draw the length/coverage boxplots. Shared with
     asymptotic/construction_study.py, which writes a CSV with identical columns."""
     df = pd.read_csv(results_path)
+    for name in statistic_names:
+        for lvl in alpha_levels:
+            prefix = f"{name}_{lvl['sigma']}sigma"
+            df[f"{prefix}_upper_below"] = df[f"{prefix}_upper"] < df["mu_true"]
+            df[f"{prefix}_lower_above"] = df[f"{prefix}_lower"] > df["mu_true"]
     agg_kwargs = {}
     for name in statistic_names:
         for lvl in alpha_levels:
@@ -334,6 +363,10 @@ def summarize_and_plot(results_path, summary_path, paired_summary_path, plots_di
             agg_kwargs[f"{prefix}_length_q50"] = (f"{prefix}_length", "median")
             agg_kwargs[f"{prefix}_length_q75"] = (f"{prefix}_length", lambda x: x.quantile(0.75))
             agg_kwargs[f"{prefix}_coverage"]   = (f"{prefix}_covered", "mean")
+            # Misses split by side: a shift of mu_hat moves misses from one side to the other while
+            # leaving a symmetric (LRS) interval's total coverage nearly unchanged.
+            agg_kwargs[f"{prefix}_miss_below"] = (f"{prefix}_upper_below", "mean")
+            agg_kwargs[f"{prefix}_miss_above"] = (f"{prefix}_lower_above", "mean")
             # Fraction of toys where no scan point was accepted anywhere (the
             # test statistic never dipped below its QR-predicted critical
             # value) -- _construct_ci reports these as NaN lower/upper bounds,
@@ -367,6 +400,7 @@ def summarize_and_plot(results_path, summary_path, paired_summary_path, plots_di
     paired.to_csv(paired_summary_path, index=False)
     logger.info(f"Saved paired summary: {paired_summary_path}")
 
+    mu_grid = [mu for mu in mu_grid if np.isclose(summary["mu_true"], mu).any()]  # e.g. a --cells run
     plot_construction_boxplots(summary, statistic_names, alpha_levels, mu_grid, plots_dir)
 
 
@@ -439,9 +473,14 @@ def main():
     alpha_levels  = load_config(args.config)["train_quantile_regression"]["quantile_regression"]["alpha_levels"]
     qr_models_dir = config_workflow["qr_models_dir"]
 
-    results_path = config_workflow["output"]["results_path"]
-    summary_path = config_workflow["output"]["summary_path"]
-    plots_dir    = config_workflow["output"]["plots_dir"]
+    bounds = load_scan_bounds(config_workflow, args.scan_bounds)
+    suffix = scan_bounds_suffix(config_workflow, bounds)
+    cells  = parse_cells(args.cells)
+    logger.info(f"Profile bounds: {bounds}" + (f" (outputs suffixed {suffix})" if suffix else ""))
+
+    results_path = insert_suffix(config_workflow["output"]["results_path"], suffix)
+    summary_path = insert_suffix(config_workflow["output"]["summary_path"], suffix)
+    plots_dir    = insert_suffix(config_workflow["output"]["plots_dir"], suffix)
 
     n_jobs_config = args.n_jobs if args.n_jobs is not None else config_workflow.get("n_jobs", -2)
     if args.n_jobs is not None:
@@ -479,6 +518,8 @@ def main():
             flat_counter += 1
             if (mu_true, tes_true, toy_index) in completed:
                 continue
+            if cells is not None and (mu_true, tes_true) not in cells:
+                continue
             tasks.append((mu_true, tes_true, toy_index, rng_seed))
 
     logger.info(f"{len(tasks)}/{n_total} toys to process")
@@ -500,7 +541,7 @@ def main():
                     _process_one_toy, mu_true, tes_true, toy_index, rng_seed,
                     fit_config_path, measurement, scan_param, scan_grid,
                     fit_strategy, freeze_params, statistics_cfg, alpha_levels,
-                    qr_models_dir, results_path, fieldnames,
+                    qr_models_dir, results_path, fieldnames, bounds,
                 )
                 for mu_true, tes_true, toy_index, rng_seed in tasks
             ]
@@ -512,10 +553,10 @@ def main():
                     logger.info(f"Completed {n_done}/{len(futures)} toys")
 
     logger.info("All toys complete. Aggregating summary statistics.")
-    paired_summary_path = config_workflow["output"].get(
+    paired_summary_path = insert_suffix(config_workflow["output"].get(
         "paired_summary_path",
-        os.path.join(os.path.dirname(summary_path), "paired_construction_summary.csv"),
-    )
+        os.path.join(os.path.dirname(config_workflow["output"]["summary_path"]), "paired_construction_summary.csv"),
+    ), suffix)
     summarize_and_plot(results_path, summary_path, paired_summary_path, plots_dir,
                        statistic_names, alpha_levels, mu_grid, scan_grid)
 

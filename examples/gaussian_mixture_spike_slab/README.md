@@ -81,9 +81,14 @@ All scripts run from this directory (`python scripts/<...>.py --config config.pi
     formula cutoffs, paired toy by toy with the QR run (reads the `construction_study` block;
     outputs get an `_asymptotic` suffix). `--approximation product` uses C_B instead of C_A
     (`_asymptotic_product` outputs); `--approximation wide product` computes both from one scan per
-    toy. Supports `--yield_scale` like the QR construction study. `run_asymptotic_construction_scales.sh`
-    runs both approximations at every yield scale of the cutoff study (1/16 ... 8).
-  - `compare_construction.py`: collects every QR / C_A / C_B construction summary at every scale into
+    toy. `--approximation asimov` is the Asimov-width cutoff C_S (`asymptotics.fts_cutoffs_asimov`, after
+    the "New cutoff" note): the likelihood width is calibrated on the Asimov data at the plug-in
+    point instead of taken from the Fisher information. Closed form (eq. (1)) for Gaussian foci,
+    exact numerical quantile for the Student-t foci; `_asymptotic_asimov` outputs, about 1-2 s (GMM)
+    or 8 s (FAIR) per toy on top of the scan. Supports `--yield_scale` like the QR construction study.
+    `run_asymptotic_construction_scales.sh` runs all three approximations at every yield scale of the
+    cutoff study (1/16 ... 8).
+  - `compare_construction.py`: collects every QR / C_A / C_B / C_S construction summary at every scale into
     `output/construction_study/construction_comparison.csv` and draws coverage and interval length
     vs. true mu (per scale) and vs. scale in `output/plots/construction_comparison/`.
   - `make_core_figures.py`: the core results figures -- the construction study's coverage and
@@ -127,6 +132,13 @@ construction-study scripts) is unchanged in principle from the parent
 example's run order, but hasn't been run under this geometry yet.
 
 ## Status
+
+**Model settings since 2026-10-08** (earlier results: `output/archive/*_archive_20261008_pre_unconstrained_asimov/`,
+see the MANIFEST there). `config_fit_histogram.yml` sets `ConstrainNuisances: false`, so the NLL has
+no Gaussian(0, 1) penalty on `nu_pull`. Fits and scans bound nu to `gmm_analytic.NU_FIT_RANGE` =
+(-1.5, 1.5), wider than the (-0.5, 0.5) range toys are thrown over. Unconstrained, ±0.5 left 23% of
+restricted fits at the true mu on the bound; ±1.5 leaves about 3%. QR evaluated at nu_hat outside its
+training range extrapolates flat. The NSBI model keeps its constraint and the ±0.5 bound.
 
 Histogram model verified working end-to-end under the new geometry: Asimov
 fit recovers `mu=1.0, nu_pull=0.0` exactly, toy fits track truth across

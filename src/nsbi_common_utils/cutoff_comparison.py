@@ -19,9 +19,12 @@ and, for each method, two things:
   formulas at J_e(mu_true, nu_hat(mu_true)), QR at (mu_true, nu_hat(mu_true)) -- i.e. the
   coverage the method actually delivers when used as intended.
 
-Methods (``asymptotics``): for FTS, ``A`` = wide-focus cutoff C_A (:func:`asymptotics.fts_cutoff`)
-and ``B`` = Gaussian-product cutoff C_B (:func:`asymptotics.fts_cutoff_gaussian_product`, focus
-moment-matched); for LRS, ``Wilks``. Plus ``QR`` (the QR model trained at the same scale) and
+Methods (``asymptotics``): for FTS, ``A`` = wide-focus cutoff C_A (:func:`asymptotics.fts_cutoff`),
+``B`` = Gaussian-product cutoff C_B (:func:`asymptotics.fts_cutoff_gaussian_product`, focus
+moment-matched) and ``S`` = Asimov-width cutoff C_S (:func:`asymptotics.fts_cutoffs_asimov`; it needs
+the model, so it is read from per-toy columns named by :func:`asimov_column` -- at the truth for the
+estimate, at (mu_true, nu_hat(mu_true)) for the coverage -- and skipped when they are absent); for
+LRS, ``Wilks``. Plus ``QR`` (the QR model trained at the same scale) and
 ``QR_nominal`` (the QR model trained at scale 1, applied at every scale), when the caller supplies
 them. The regime of each FTS row is described by rho = J_e(theta_0) var_f (focus width relative to
 the likelihood width) and a = sqrt(J_e(theta_0)) (mu_true - mean_f).
@@ -46,6 +49,7 @@ _NAME_RE = re.compile(r"^FTS_std(?P<std>[0-9.]+)_df(?P<df>[0-9.]+|inf)$")
 METHOD_STYLE = {
     "A":          {"color": "#2a78d6", "linestyle": "-",  "label": r"$C_A$ (wide focus)"},
     "B":          {"color": "#eb6834", "linestyle": "--", "label": r"$C_B$ (Gaussian product)"},
+    "S":          {"color": "#8b5cd6", "linestyle": (0, (6, 1.5, 1, 1.5)), "label": r"$C_S$ (Asimov width)"},
     "Wilks":      {"color": "#2a78d6", "linestyle": "-",  "label": "Wilks"},
     "QR":         {"color": "#1baf7a", "linestyle": "-.", "label": "QR (same scale)"},
     "QR_nominal": {"color": "#eda100", "linestyle": ":",  "label": "QR (trained at scale 1)"},
@@ -65,6 +69,12 @@ def parse_focus_name(name):
     if m is None:
         return np.nan, np.nan
     return float(m.group("std")), (np.inf if m.group("df") == "inf" else float(m.group("df")))
+
+
+def asimov_column(name, sigma, point):
+    """Per-toy column holding the C_S cutoff of statistic ``name`` at ``sigma``, evaluated at
+    ``point`` = "hat" (mu_true, nu_hat(mu_true)) or "true" (the true parameters)."""
+    return f"{name}_cs{sigma}sigma_{point}"
 
 
 def _bootstrap_quantile_se(x, alphas, n_boot, rng):
@@ -136,6 +146,10 @@ def summarize(toys, statistics_cfg, alpha_levels, qr_predict=None, n_boot=200, s
                     cutoffs["A"] = asymptotics.fts_cutoff(p, log_je_hat, log_f0)
                     estimates["B"] = asymptotics.fts_cutoff_gaussian_product(p, log_je_true, mu0, mean_f, var_f)
                     cutoffs["B"] = asymptotics.fts_cutoff_gaussian_product(p, log_je_hat, mu0, mean_f, var_f)
+                    col_hat, col_true = (asimov_column(name, lvl["sigma"], pt) for pt in ("hat", "true"))
+                    if col_hat in cell and col_true in cell:
+                        estimates["S"] = float(cell[col_true].iloc[0])
+                        cutoffs["S"] = cell[col_hat].to_numpy()[ok]
                 for method in qr_methods:
                     at_truth = qr_predict(method, scale, name, lvl["sigma"], np.array([mu0]), np.array([nu]))
                     if at_truth is None:
@@ -211,7 +225,7 @@ def _save(fig, path):
     plt.close(fig)
 
 
-def plot_regime(pooled, sigma, metric, path, methods=("A", "B", "QR", "QR_nominal")):
+def plot_regime(pooled, sigma, metric, path, methods=("A", "B", "S", "QR", "QR_nominal")):
     """One panel per method: ``metric`` ('relmse' or 'coverage_error') of every FTS statistic
     against rho, one line per statistic through its scales (colour = focus df, marker = focus
     std). RelMSE panels show each point's MC noise interval as a grey bar; coverage panels show
@@ -249,7 +263,7 @@ def plot_regime(pooled, sigma, metric, path, methods=("A", "B", "QR", "QR_nomina
     _save(fig, path)
 
 
-def plot_cutoffs(summary, scale, nu, sigma, path, methods=("A", "B", "QR", "QR_nominal")):
+def plot_cutoffs(summary, scale, nu, sigma, path, methods=("A", "B", "S", "QR", "QR_nominal")):
     """Small multiples (rows = focus std, columns = focus df) of the cutoff vs. mu_true at one
     scale and true nu: the MC quantile (+-1 bootstrap SE) and each method's estimate at the truth."""
     sel = summary[(summary["scale"] == scale) & np.isclose(summary["nu_true"], nu) & (summary["sigma"] == sigma)
@@ -414,20 +428,21 @@ def make_figures(summary, pooled, plots_dir, cutoff_scales, nu=0.0, nominal_rate
 # --- Construction studies: QR vs. asymptotic critical values ------------------------------------------
 
 # Summary-file suffix of each construction-study method (see the examples' construction_study scripts).
-CONSTRUCTION_METHODS = {"QR": "", "C_A": "_asymptotic", "C_B": "_asymptotic_product"}
+CONSTRUCTION_METHODS = {"QR": "", "C_A": "_asymptotic", "C_B": "_asymptotic_product", "C_S": "_asymptotic_asimov"}
 CONSTRUCTION_STYLE = {
     "QR":    METHOD_STYLE["QR"],
     "C_A":   METHOD_STYLE["A"],
     "C_B":   METHOD_STYLE["B"],
+    "C_S":   METHOD_STYLE["S"],
     "Wilks": METHOD_STYLE["Wilks"],
 }
-_SUMMARY_RE = re.compile(r"^(?P<stem>.+?)(?P<method>_asymptotic_product|_asymptotic)?(?:_x(?P<scale>[0-9.eE+-]+))?\.csv$")
+_SUMMARY_RE = re.compile(r"^(?P<stem>.+?)(?P<method>_asymptotic_product|_asymptotic_asimov|_asymptotic)?(?:_x(?P<scale>[0-9.eE+-]+))?\.csv$")
 
 
 def discover_construction_summaries(summary_path):
     """[(method, scale, path)] for every construction summary next to ``summary_path`` (the QR run's
-    configured summary file): QR, "_asymptotic" (C_A) and "_asymptotic_product" (C_B), each at yield
-    scale 1 or "_x{k}"."""
+    configured summary file): QR, "_asymptotic" (C_A), "_asymptotic_product" (C_B) and
+    "_asymptotic_asimov" (C_S), each at yield scale 1 or "_x{k}"."""
     directory, base = os.path.split(summary_path)
     stem = os.path.splitext(base)[0]
     found = []
@@ -435,7 +450,8 @@ def discover_construction_summaries(summary_path):
         m = _SUMMARY_RE.match(fname)
         if m is None or m.group("stem") != stem:
             continue
-        method = {None: "QR", "_asymptotic": "C_A", "_asymptotic_product": "C_B"}[m.group("method")]
+        method = {None: "QR", "_asymptotic": "C_A", "_asymptotic_product": "C_B",
+                  "_asymptotic_asimov": "C_S"}[m.group("method")]
         found.append((method, float(m.group("scale") or 1.0), os.path.join(directory, fname)))
     return found
 
@@ -443,16 +459,22 @@ def discover_construction_summaries(summary_path):
 def compare_construction(entries, nuisance_col, statistic_names, alpha_levels):
     """Long table of construction-study summaries: one row per (scale, mu_true, nuisance, statistic,
     sigma, method) with n_toys, coverage (+ binomial standard error), average length, length
-    quartiles and the rate of empty intervals. For LRS the two asymptotic methods coincide (Wilks),
-    so their rows are reported once, as method "Wilks"."""
+    quartiles and the rate of empty intervals. For LRS the asymptotic methods coincide (Wilks), so their
+    rows are reported once per scale, as method "Wilks" (from C_A, else C_B, else C_S)."""
     rows = []
+    wilks_source = {}
+    for method, scale, _ in entries:
+        if method != "QR":
+            wilks_source.setdefault(scale, [])
+            wilks_source[scale].append(method)
+    wilks_source = {k: min(v, key=["C_A", "C_B", "C_S"].index) for k, v in wilks_source.items()}
     for method, scale, path in entries:
         summary = pd.read_csv(path)
         for name in statistic_names:
-            if name == "LRS" and method == "C_B":
+            if name == "LRS" and method != "QR" and method != wilks_source[scale]:
                 continue
             std, df = parse_focus_name(name)
-            label = "Wilks" if (name == "LRS" and method == "C_A") else method
+            label = "Wilks" if (name == "LRS" and method != "QR") else method
             for lvl in alpha_levels:
                 prefix = f"{name}_{lvl['sigma']}sigma"
                 if f"{prefix}_coverage" not in summary:
@@ -490,7 +512,7 @@ def plot_construction_vs_mu(table, scale, nuisance, sigma, metric, path, nuisanc
     if sel.empty:
         return
     stds, dfs = sorted(sel["std"].unique()), sorted(sel["df"].unique())
-    methods = [m for m in ("QR", "C_A", "C_B") if (sel["method"] == m).any()]
+    methods = [m for m in ("QR", "C_A", "C_B", "C_S") if (sel["method"] == m).any()]
     fig, axes = plt.subplots(len(stds), len(dfs), figsize=(2.9 * len(dfs), 2.3 * len(stds)),
                              sharex=True, sharey=(metric == "coverage"), squeeze=False)
     for r, std in enumerate(stds):
@@ -533,7 +555,7 @@ def plot_construction_vs_scale(table, sigma, metric, path):
     pooled = sel.groupby(["statistic", "std", "df", "method", "scale"]).agg(
         value=(metric, "mean"), alpha=("alpha", "first"), n=("n_toys", "sum")).reset_index()
     stds, dfs = sorted(pooled["std"].unique()), sorted(pooled["df"].unique())
-    methods = [m for m in ("QR", "C_A", "C_B") if (pooled["method"] == m).any()]
+    methods = [m for m in ("QR", "C_A", "C_B", "C_S") if (pooled["method"] == m).any()]
     fig, axes = plt.subplots(len(stds), len(dfs), figsize=(2.9 * len(dfs), 2.3 * len(stds)),
                              sharex=True, sharey=(metric == "coverage"), squeeze=False)
     for r, std in enumerate(stds):

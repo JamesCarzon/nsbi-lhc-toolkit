@@ -66,13 +66,13 @@ logger = logging.getLogger(__name__)
 hep.style.use(hep.style.ATLAS)
 
 # Restricted-MLE nu_pull (the actual fit parameter, NOT physical nu -- see
-# config_fit_nsbi.yml's Systematics comment / KNOWN_ISSUES.md) is kept
-# inside the QR critical-value models' training domain (nu's physical range,
-# converted to pull units) -- see train_quantile_regression.py's priors.
+# config_fit_nsbi.yml's Systematics comment / KNOWN_ISSUES.md) is kept inside
+# gmm_analytic.NU_FIT_RANGE. That is wider than the QR models' training domain
+# (priors.nu), so QR evaluated at nu_hat outside it extrapolates (CatBoost: flat).
 # Applied to BOTH models (unlike NSBI_BOUNDS below, which adds an mu bound
 # and is NSBI-only) -- this predates and is independent of the NSBI-specific
 # Migrad-blowup fix in KNOWN_ISSUES.md.
-SCAN_BOUNDS = {"nu_pull": (gmm_analytic.pull_from_nu(-0.5), gmm_analytic.pull_from_nu(0.5))}
+SCAN_BOUNDS = {"nu_pull": tuple(gmm_analytic.pull_from_nu(nu) for nu in gmm_analytic.NU_FIT_RANGE)}
 
 # Applied ONLY when --model nsbi -- adds the mu bound on top of SCAN_BOUNDS.
 # See KNOWN_ISSUES.md's Migrad-blowup entry (bounds needed for fit stability)
@@ -83,7 +83,8 @@ SCAN_BOUNDS = {"nu_pull": (gmm_analytic.pull_from_nu(-0.5), gmm_analytic.pull_fr
 # closed-form check in gmm_analytic.py), so extending the FIT domain to
 # mu=-1 to smooth the boundary-driven coverage distortion is safe here,
 # unlike the parent example where it wasn't).
-NSBI_BOUNDS = {**SCAN_BOUNDS, "mu": (-1.0, 5.0)}
+# NSBI keeps the original nu range (its nu ratio networks are trained on it; Migrad stability).
+NSBI_BOUNDS = {"nu_pull": (gmm_analytic.pull_from_nu(-0.5), gmm_analytic.pull_from_nu(0.5)), "mu": (-1.0, 5.0)}
 
 # mu's scan/QR-training domain is extended below its physical floor
 # (mirroring Higgs's mu_htautau) specifically to smooth the boundary-driven

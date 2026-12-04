@@ -53,6 +53,9 @@ class sbi_parametric_model:
                 self.measurement_name                   = measurement_name
                 self.poi                                = measurement["config"]["poi"]
                 self.measurement_param_dict             = measurement["config"]["parameters"]
+                # False drops the Gaussian(0, 1) penalty on NormPlusShape parameters from the NLL
+                # (fit config: General.Measurement.ConstrainNuisances).
+                self.constrain_nuisances                = measurement["config"].get("constrain_nuisances", True)
                 break
         self.param_names = [p['name'] for p in self.workspace['measurements'][0]['config']['parameters']]
         
@@ -804,6 +807,7 @@ class sbi_parametric_model:
         """
         num_unc  = self.num_unconstrained_param
         has_syst = self.has_normplusshape
+        constrain = self.constrain_nuisances
 
         _batched_var = jax.vmap(_calculate_combined_var, in_axes=(None, 0, 0))
 
@@ -853,7 +857,7 @@ class sbi_parametric_model:
             )
             llr_pe = jnp.log(dnu_dx) - jnp.log(nu_unbinned)
 
-            llr_constraints = jnp.sum(param_syst ** 2)
+            llr_constraints = jnp.sum(param_syst ** 2) if constrain else 0.0
 
             return (llr_binned
                     + llr_rate

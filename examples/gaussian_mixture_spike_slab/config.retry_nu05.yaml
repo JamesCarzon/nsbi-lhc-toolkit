@@ -1,0 +1,687 @@
+# Master pipeline config for the Gaussian mixture example -- mirrors
+# FAIR_universe_Higgs_tautau/config.pipeline.yaml's structure and block
+# names, scoped down to what an analytic-but-NSBI-trained 2-component model
+# needs. See ../model.tex for the ground-truth likelihood and
+# ../README.md for the run order.
+
+simulate_gmm:
+  seed: 42
+  n_events_per_sample: 500000   # per basis sample ("pos"/"neg"), per variation (nominal/nu_up/nu_dn)
+  output:
+    dir: "./saved_datasets/"
+
+
+# Settings for nominal density ratio estimation (pos vs neg, at nu0)
+neural_likelihood_ratio_estimation:
+  nsbi_fit_config: "./config_fit_nsbi.yml"
+  filter_region: "SR"
+  saved_data_path: "./saved_datasets/"
+  output_training_dir: "output_training_nominal"
+
+  use_log_loss: false
+  delete_existing_models: false
+  force_train: false
+
+  basis_processes_to_train: ["pos", "neg"]
+  num_ensemble_members_evaluation: 1
+  num_ensemble_members_training: 1   # single model per process -- see note below on why this is
+                                      # probably fine as-is, unlike Higgs's 50-member ensembles
+
+  # Validated with scripts/validate_nre_against_analytic.py's density-weighted
+  # residual (the number that matters -- see that script's docstring for why
+  # the plain uniform-grid residual is misleading). Re-run that script after
+  # any config change here.
+  #
+  # "neg" is trained against ITSELF (neg IS the reference sample), a trivial
+  # task with a ratio of exactly 1 everywhere -- its near-zero residual
+  # doesn't validate anything. "pos" vs "neg" is the real (non-trivial,
+  # ~2.86-sigma-separation) classification task, and it's the ONLY ratio mu
+  # depends on. Its ~0.13-0.24 log-ratio residual LOOKS large but is NOT a
+  # training deficiency: computed the Bayes-optimal BCE loss for this exact
+  # classification problem analytically (0.18750) and confirmed the trained
+  # network converges to 0.1868-0.1875 within 1-2 epochs -- statistically at
+  # the theoretical floor, not fixable with more capacity/data/epochs (see
+  # KNOWN_ISSUES.md's "NSBI's mu likelihood surface doesn't track the true
+  # mu" entry). Do not "fix" this by cranking hidden_layers/neurons/epochs
+  # without re-deriving that floor first.
+  common_training_params: &common_params
+    hidden_layers: 2
+    neurons: 64
+    number_of_epochs: 30
+    batch_size: 512
+    learning_rate: 0.001
+    scalerType: "MinMax"
+
+    calibration: false
+    recalibrate_output: false
+    type_of_calibration: "histogram"
+    num_bins_cal: null
+
+    callback: true
+    callback_patience: 15
+    callback_factor: 0.5
+
+    validation_split: 0.1
+    holdout_split: 0.2
+
+    load_trained_models: true   # 'force_train' flag in script overrides this
+
+    verbose: 1
+    plot_scaled_features: false
+
+    num_workers: 0
+
+  training_settings:
+    pos:
+      <<: *common_params
+    neg:
+      <<: *common_params
+
+
+# Section for systematic (nu shape) uncertainty estimation
+systematic_uncertainty:
+  nsbi_fit_config: "./config_fit_nsbi.yml"
+  saved_data_path: "./saved_datasets/"
+  output_training_dir: "output_training_systematics"
+  filter_region: "SR"
+  force_train: false
+
+  num_ensemble_members_training: 1
+  num_ensemble_members_evaluation: 1
+  ensemble_aggregation_type: "median_score"
+
+  training_settings:
+    hidden_layers: 2
+    neurons: 64
+    number_of_epochs: 30
+    batch_size: 512
+    learning_rate: 0.001
+    scalerType: "MinMax"
+
+    calibration: false
+    recalibrate_output: false
+    type_of_calibration: "histogram"
+    num_bins_cal: null
+
+    callback: true
+    callback_patience: 15
+    callback_factor: 0.5
+
+    validation_split: 0.1
+    holdout_split: 0.2
+
+    verbose: 1
+    plot_scaled_features: false
+    load_trained_models: true
+
+    num_workers: 0
+
+
+# Sanity-check fit: build both workspaces, fit an Asimov-like dataset (the
+# nominal simulated samples), and compare the histogram vs NSBI NLL scans.
+parameter_fitting:
+  configs:
+    histogram: "./config_fit_histogram.yml"
+    nsbi: "./config_fit_nsbi.yml"
+  measurement: "gaussian_mixture_signal_strength"
+  output:
+    plots_dir: "./output/plots/parameter_fitting"
+  scan:
+    parameter: "mu"
+    range: [-1.0, 5.0]  # extended below the physical floor to match
+                         # NSBI_BOUNDS -- see KNOWN_ISSUES.md.
+    steps: 101
+
+
+# Toy-study (pseudo-experiment) settings: throws toys at a grid of true
+# (mu, nu) points, fits both the histogram and NSBI models to each, and
+# compares fitted-parameter distributions + fit speed.
+# Grid points span mu's full [-1,5] fit/scan domain (0, 3, 5) at three nu
+# values each -- revisited from the original [0,10]-spanning guess when the
+# domain was narrowed to [-1,5], see KNOWN_ISSUES.md.
+toy_study:
+  histogram_fit_config: "./config_fit_histogram.yml"
+  nsbi_fit_config: "./config_fit_nsbi.yml"
+  measurement: "gaussian_mixture_signal_strength"
+  seed: 42
+  n_toys: 30
+  fit_strategy: 2
+  freeze_params: []
+  grid:
+    points:
+      - [0.0, -0.5]
+      - [0.0, 0.0]
+      - [0.0, 0.5]
+      - [3.0, -0.5]
+      - [3.0, 0.0]
+      - [3.0, 0.5]
+      - [5.0, -0.5]
+      - [5.0, 0.0]
+      - [5.0, 0.5]
+  test_statistics:
+    scan_parameter: "mu"
+    scan_range: [-1.0, 5.0]  # matches NSBI_BOUNDS -- see KNOWN_ISSUES.md.
+    scan_size: 201  # increased from 101 -- see KNOWN_ISSUES.md's scan-resolution
+                     # diagnostic (small, consistent, but not sufficient-alone
+                     # improvement to coverage).
+    focus:   # single FTS shown in this script's diagnostic plots -- "narrow", from model.tex
+      a: -1.0
+      b: 5.0
+      df: 30.0
+      mu: 1.0
+      sigma: 1.0
+  output:
+    plots_dir: "./output/plots/toy_study"
+    results_path: "./output/toy_study/toy_fit_results.csv"
+
+
+# Quantile-regression calibration data + training: draws (mu, nu) from a
+# uniform prior, throws one toy per draw, evaluates each named statistic at
+# the toy's own true (null-hypothesis) point, and trains a quantile
+# regressor for each statistic's critical value as a function of (mu, nu).
+train_quantile_regression:
+  histogram_fit_config: "./config_fit_histogram.yml"
+  nsbi_fit_config: "./config_fit_nsbi.yml"   # used when scripts/quantile_regression/train_quantile_regression.py --model nsbi
+  measurement: "gaussian_mixture_signal_strength"
+  seed: 123
+  n_samples: 100000  # TOTAL desired -- was 50000 in the parent gaussian_mixture example;
+                      # doubled to give the QR regressor enough resolution across the now-wider,
+                      # more complex (negative-inclusive) calibration domain -- see KNOWN_ISSUES.md.
+                      # Shard across machines the same way as the parent example
+                      # (--n_samples <shard_size> --seed <distinct> --results_path <shard>.csv
+                      # --samples_only, merged with scripts/quantile_regression/merge_qr_shards.py) -- NSBI GPU-bound
+                      # compute doesn't parallelize across processes on one machine (confirmed
+                      # empirically there: n_jobs=4 gave no speedup over n_jobs=1).
+  n_jobs: -2
+  fit_strategy: 2
+  freeze_params: []
+  priors:
+    mu: [-1.0, 5.0]  # extended below the physical floor -- see KNOWN_ISSUES.md.
+    nu: [-0.5, 0.5]   # physical range (Up/Dn templates at nu=+-0.5) -- see KNOWN_ISSUES.md.
+  test_statistics:
+    scan_parameter: "mu"
+    scan_range: [-1.0, 5.0]  # must move with priors.mu above -- nullHypothesis snaps to
+                              # the nearest scan-grid point, so a mismatched range would
+                              # silently clamp samples to the wrong point.
+    scan_size: 121  # spacing 0.05, so qr_size_study's true mu grid 0, 0.3, ..., 3 is on it (2026-10-08); was 201 (KNOWN_ISSUES.md's scan-resolution diagnostic).
+    # Same focus grid as FAIR_universe_Higgs_tautau (its scripts/solve_focus_scales.py): target
+    # (untruncated) std in {0.125, 0.25, 0.5, 1.0} x df in {5, 10, 20, inf}, with the Student-t
+    # scale solved from std and df; all centred at mu=1 on [-1, 5]. LRS + 16 FTS = 17 statistics.
+    # Replaced the earlier scale {0.5, 1, 2} x df {5, 10, 15} grid (outputs archived under
+    # output/archive/*_archive_pre_focus_std_grid/).
+    statistics:
+      - name: "LRS"
+        focus: null
+      - name: "FTS_std0.125_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.09682458365518543
+      - name: "FTS_std0.125_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.11180339887498948
+      - name: "FTS_std0.125_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.11858541225631422
+      - name: "FTS_std0.125_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 0.125
+      - name: "FTS_std0.25_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.19364916731037085
+      - name: "FTS_std0.25_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.22360679774997896
+      - name: "FTS_std0.25_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.23717082451262844
+      - name: "FTS_std0.25_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 0.25
+      - name: "FTS_std0.5_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.3872983346207417
+      - name: "FTS_std0.5_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.4472135954999579
+      - name: "FTS_std0.5_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.4743416490252569
+      - name: "FTS_std0.5_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 0.5
+      - name: "FTS_std1.0_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.7745966692414834
+      - name: "FTS_std1.0_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.8944271909999159
+      - name: "FTS_std1.0_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.9486832980505138
+      - name: "FTS_std1.0_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 1.0
+  quantile_regression:
+    algorithm: "cat-gb"
+    alpha_levels:
+      - {sigma: 1, alpha: 0.6827}
+      - {sigma: 2, alpha: 0.9545}
+    algorithm_kwargs: {}
+  output:
+    results_path: "./output/train_quantile_regression/samples.csv"
+    models_dir: "./output/train_quantile_regression/models/"
+    plots_dir: "./output/plots/train_quantile_regression"
+
+
+# Construction (coverage) study: for a grid of true (mu, nu) points, throws
+# many toys, builds LRS/FTS confidence intervals using the trained QR
+# critical values, and checks coverage + interval length. Histogram model
+# only -- the QR models were calibrated on its test-statistic distributions.
+construction_study:
+  histogram_fit_config: "./config_fit_histogram.yml"
+  nsbi_fit_config: "./config_fit_nsbi.yml"   # used when scripts/quantile_regression/perform_construction_study.py --model nsbi
+  measurement: "gaussian_mixture_signal_strength"
+  seed: 177   # retry (2026-11-06): fresh toys, not the seed-77 toys of the original run
+  n_toys: 2000   # TOTAL desired -- sharded 500/500 across ghidorah1+ghidorah2 via
+                  # --n_toys 500 --seed <distinct> --results_path <shard>.csv, then merged
+                  # with scripts/quantile_regression/merge_construction_shards.py. Matches Higgs's own scale.
+  fit_strategy: 2
+  freeze_params: []
+  n_jobs: -2
+  grid:
+    # True mu range [0,3] (matches Higgs's own construction_study grid range/spacing),
+    # narrower than the [-1,10] scan_range/QR-training prior below -- the scan still
+    # explores the full (now negative-extended) domain, only the TRUE evaluation
+    # points are narrowed, and stay within the physical range (this grid is what
+    # gets checked for coverage, not what the fit/scan is allowed to explore).
+    # Retry of the nu* = 0.5 undercoverage (gaussian_mixture_coverage_lines_..._1sigma): nu* = 0.5 is nu_pull = 1, the
+    # Up template node; nu* = 0.45 is an off-node control (as FAIR moved TES* from +-1 to +-0.9).
+    mu: [0.6, 0.8, 1.0, 1.2, 1.4]
+    nu: [0.45, 0.5]
+  test_statistics:
+    scan_parameter: "mu"
+    scan_range: [-1.0, 5.0]  # must match train_quantile_regression's scan_range --
+                             # same trained QR model files get loaded here.
+    scan_size: 201  # must match train_quantile_regression's scan_size for the QR construction study.
+                    # NOTE (2026-10-08): QR's grid is now 121; the asymptotic construction
+                    # rerun used 201. Set to 121 before rerunning QR construction.
+    # Must match train_quantile_regression's statistics exactly (same names ->
+    # same trained QR model files get loaded here).
+    statistics:
+      - name: "LRS"
+        focus: null
+      - name: "FTS_std0.125_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.09682458365518543
+      - name: "FTS_std0.125_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.11180339887498948
+      - name: "FTS_std0.125_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.11858541225631422
+      - name: "FTS_std0.125_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 0.125
+      - name: "FTS_std0.25_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.19364916731037085
+      - name: "FTS_std0.25_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.22360679774997896
+      - name: "FTS_std0.25_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.23717082451262844
+      - name: "FTS_std0.25_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 0.25
+      - name: "FTS_std0.5_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.3872983346207417
+      - name: "FTS_std0.5_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.4472135954999579
+      - name: "FTS_std0.5_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.4743416490252569
+      - name: "FTS_std0.5_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 0.5
+      - name: "FTS_std1.0_df5"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 5.0
+          mu: 1.0
+          sigma: 0.7745966692414834
+      - name: "FTS_std1.0_df10"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 10.0
+          mu: 1.0
+          sigma: 0.8944271909999159
+      - name: "FTS_std1.0_df20"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: 20.0
+          mu: 1.0
+          sigma: 0.9486832980505138
+      - name: "FTS_std1.0_dfinf"
+        focus:
+          a: -1.0
+          b: 5.0
+          df: .inf
+          mu: 1.0
+          sigma: 1.0
+  qr_models_dir: "./output/train_quantile_regression/models/"
+  output:
+    results_path: "./output/construction_study_retry_nu05/construction_results.csv"
+    summary_path: "./output/construction_study_retry_nu05/construction_summary.csv"
+    paired_summary_path: "./output/construction_study_retry_nu05/paired_construction_summary.csv"
+    plots_dir: "./output/plots/construction_study_retry_nu05"
+
+
+# QR training-size vs. accuracy study: trains QR models at a log-spaced
+# range of training-set sizes (subsampled from train_quantile_regression's
+# own pool, not re-thrown), and reports mean-squared error against a
+# heldout-MC empirical ground truth (NOT another QR model's prediction) at
+# a small grid of (mu, nu) points. A real pipeline stage -- run
+# automatically immediately after construction_study
+# (run_binned_pipeline.sh), not a one-off manual script.
+qr_sample_size_study:
+  histogram_fit_config: "./config_fit_histogram.yml"
+  measurement: "gaussian_mixture_signal_strength"
+  pool_path: "./output/train_quantile_regression/samples.csv"  # subsampled from here
+  seed: 999
+  fit_strategy: 2
+  freeze_params: []
+  n_samples_grid:
+    min: 1000
+    max: 100000
+    num: 10   # np.unique(np.logspace(log10(min), log10(max), num).astype(int))
+  heldout:
+    n_toys: 5000   # per grid point below, independent of the training pool
+    grid:
+      mu: [0.0, 1.0, 3.0]
+      nu: [-0.5, 0.0, 0.5]
+  test_statistics:
+    scan_parameter: "mu"
+    scan_range: [-1.0, 5.0]    # must match train_quantile_regression's scan_range.
+    scan_size: 121             # must match train_quantile_regression's scan_size.
+    statistics:
+      - name: "LRS"
+        focus: null
+  quantile_regression:
+    algorithm: "cat-gb"
+    alpha_levels:
+      - {sigma: 1, alpha: 0.6827}
+    algorithm_kwargs: {}
+  output:
+    results_path: "./output/qr_sample_size_study/mse_results.csv"
+    plots_dir: "./output/plots/qr_sample_size_study"
+
+
+# QR training size vs. the asymptotic cutoffs (scripts/qr_size_vs_asymptotic.py), at yield scale 1:
+# MC critical values at a grid of true (mu, nu) as ground truth, Wilks (LRS) and the Asimov-width C_S
+# (FTS) as fixed estimates, QR trained on log-spaced subsamples of train_quantile_regression's pool
+# (several replicates per size). Statistics, scan grid, bounds and levels are train_quantile_regression's.
+qr_size_study:
+  seed: 31
+  n_jobs: 16
+  n_boot: 200
+  mc:
+    seed: 4242
+    n_toys: 5000            # per cell
+    grid:
+      mu: [0.0, 0.3, 0.6, 0.9, 1.2, 1.5, 1.8, 2.1, 2.4, 2.7, 3.0]   # must be scan-grid points (checked at startup)
+      nu: [-0.5, 0.0, 0.5]
+  # 400k-sample pool for the sweep (2026-10-14): train_quantile_regression's 100k pool (samples.csv, seed
+  # 123) plus shards 1-5 (seeds 4001-4005: 90k, 55k, 55k, 50k, 50k; same prior and bounds), merged with
+  # merge_qr_shards.py. The trained QR models stay those of the 100k pool.
+  pool_path: "./output/train_quantile_regression/samples_400k.csv"
+  # Explicit sizes so the sweep can be extended without refitting: the 1k-100k log grid (8 points) + 200k-400k.
+  # Replicates draw n samples from the pool, so at 200k-400k they overlap heavily (400k: all identical data).
+  sizes: [1000, 1931, 3728, 7197, 13895, 26827, 51795, 100000, 200000, 300000, 400000]
+  # Hyperparameter selection for --cv runs (2026-10-14): per (size, statistic[, level]), 5-fold CV pinball loss
+  # on replicate 0's training set over n_iter random candidates (drawn once with seed, shared by every size);
+  # the chosen settings are used for all n_reps replicates of that size. Default runs use CatBoost's defaults
+  # (depth 6, 1000 trees, learning rate 0.03).
+  cv:
+    n_iter: 10
+    n_folds: 5
+    seed: 7
+    params:
+      depth: {choice: [4, 6, 8]}
+      learning_rate: {loguniform: [0.01, 0.3]}
+      iterations: {choice: [500, 1000, 2000, 4000]}
+      l2_leaf_reg: {loguniform: [1, 10]}
+  n_reps: 5
+  output:
+    mc_path: "./output/qr_size_study/mc_truth.csv"
+    predictions_path: "./output/qr_size_study/predictions.csv"
+    error_path: "./output/qr_size_study/qr_size_error.csv"
+    plots_dir: "./output/plots/qr_size_study"
+
+
+# IQN counterpart of qr_size_study (scripts/run_iqn_size_vs_asymptotic.py; nsbi_common_utils.iqn_size_study):
+# an implicit quantile network f(theta, tau) per statistic, on the same pool subsamples (qr_size_study's seed,
+# sizes, n_reps, pool_path) and scored against the same MC truth (qr_size_study.output.mc_path, so run that
+# script's mc stage first). Stages tune -> fit -> plot. Hyperparameters are tuned per (size, statistic) by
+# random search (cv) on replicate 0's training set, early-stopped on held-out pinball loss at the alpha levels;
+# the tuned training length (epochs) is reused when refitting on all n rows. Ablation arms (one change each
+# from the tuned baseline, paired on identical training sets): untuned (defaults, fixed untuned_steps),
+# huber (quantile-Huber loss), holdout_es (val_frac held out for early stopping instead of the refit),
+# monotone (non-crossing head), ensemble (n_ensemble seeds averaged), shared (one network for all statistics).
+iqn_size_study:
+  device: auto                # auto | cpu | cuda[:N]; --device overrides
+  n_jobs: 1                   # 1 = in-process (GPU); >1 = CPU workers, one torch thread each
+  n_reps: 1                   # one replicate per size (2026-10-27); overrides qr_size_study.n_reps (5)
+  defaults:                   # IQNRegressor arguments; also the untuned arm's settings
+    depth: 3
+    width: 128
+    embed_dim: 64
+    dropout: 0.0
+    lr: 1.0e-3
+    weight_decay: 1.0e-5
+    batch_size: 1024          # capped at the training-set size
+    n_tau: 16                 # tau ~ U(0, 1) draws per row and batch
+    loss: pinball
+    huber_kappa: 1.0          # standardized-y units (huber arm)
+    max_epochs: 200           # early-stopping budget (tuning, holdout_es)
+    patience: 20              # evaluation rounds (one epoch or eval_steps steps, whichever is longer)
+    eval_steps: 200
+    min_steps: 2000           # floor on gradient steps, so small n still trains
+    untuned_steps: 20000
+    n_ensemble: 5
+  cv:
+    n_iter: 20                # + the defaults as candidate 0
+    n_folds: 1                # 1 = one val_frac holdout; >1 = K-fold
+    val_frac: 0.2
+    seed: 7
+    params:
+      depth: {choice: [2, 3, 4]}
+      width: {choice: [64, 128, 256]}
+      embed_dim: {choice: [32, 64]}
+      lr: {loguniform: [3.0e-4, 3.0e-3]}
+      weight_decay: {loguniform: [1.0e-6, 1.0e-3]}
+      batch_size: {choice: [256, 1024, 4096]}
+      n_tau: {choice: [8, 32]}
+      dropout: {choice: [0.0, 0.1]}
+  # 2026-10-27: LRS and two Student-t (df 5) focus statistics only, and no ensemble arm (was every statistic, all arms).
+  statistics: [LRS, FTS_std0.5_df5, FTS_std1.0_df5]
+  arms: [baseline, untuned, huber, holdout_es, monotone, shared]
+  output:
+    tuning_path: "./output/iqn_size_study/iqn_tuning.csv"
+    predictions_path: "./output/iqn_size_study/iqn_predictions.csv"
+    fit_log_path: "./output/iqn_size_study/iqn_fit_log.csv"
+    error_path: "./output/iqn_size_study/iqn_size_error.csv"
+    plots_dir: "./output/plots/iqn_size_study"
+
+
+# Plain MC vs. the asymptotic cutoffs at one parameter point (scripts/run_mc_point_vs_asymptotic.py;
+# nsbi_common_utils.mc_point_study), 2026-10-28: how many toys at the point does the empirical quantile need
+# before it is a more accurate cutoff than Wilks (LRS) / C_S (FTS)? Toys are thrown exactly as the QR-size MC
+# truth, in parts (one per host: own --seed, --part); errors use each subsample's left-out remainder as the
+# reference. Start at 100k toys; add parts if the crossovers are unresolved.
+mc_point_study:
+  # Points run so far (each in its own mc_dir; the plot stage checks every row was thrown at `point`):
+  #   mu = 1, nominal nuisance -> ./output/mc_point_study/ (2026-10-28, 100k toys; no bias resolved)
+  #   mu = 0, nominal nuisance -> ./output/mc_point_study/mu0_nominal/ (2026-10-28, 100k toys, seeds 9200-9206;
+  #     extended 2026-10-29 to ~1M with parts x*, seeds 9220+, to resolve LRS at 2 sigma; 100k results kept in
+  #     mc_point_crossover_100k.csv)
+  point: {mu: 0.0, nuisance: nominal}   # nominal = the model's nominal nuisance value, or a number
+  n_toys: 1000000                       # target total over all parts (bookkeeping for the launch script)
+  seed: 9100                            # per-part seeds: seed + part index (launch script)
+  statistics: [LRS, FTS_std0.5_df5, FTS_std1.0_df5]
+  m_grid: {min: 100, max: 200000, num: 20}  # R = min(500, N // m) disjoint subsamples per size
+  n_boot: 500
+  output:
+    mc_dir: "./output/mc_point_study/mu0_nominal/"
+    plots_dir: "./output/plots/mc_point_study/mu0_nominal"
+
+
+# Cutoff comparison vs. sample size (scripts/asymptotic/run_sample_size_scaling.py): for each yield
+# scale k (every histogram yield scaled by k; k = 1 is the nominal 1050 events), throws n_toys toys
+# per true (mu, nu) and records every train_quantile_regression statistic (LRS + the 16 FTS focus
+# configs, same scan grid and bounds as QR training) at the true mu, plus J_e at the truth and at the
+# restricted MLE there. The analysis (nsbi_common_utils.cutoff_comparison) compares the high-stats
+# MC quantile against the wide-focus (C_A) and Gaussian-product (C_B) asymptotic cutoffs and against
+# QR (scale-matched where trained, and the k = 1 QR at every scale), both as quantile estimates at
+# the truth and as per-toy plug-in cutoffs (realised coverage). The previous single-focus version is
+# archived: scripts/asymptotic/archive/, output/archive/{,plots/}sample_size_scaling_study_archive_pre_cutoff_comparison/.
+sample_size_scaling_study:
+  histogram_fit_config: "./config_fit_histogram.yml"
+  measurement: "gaussian_mixture_signal_strength"
+  seed: 2025
+  n_toys: 2000        # per (scale, mu, nu) cell; toy seeds are prefix-stable, so this can be raised later
+  n_boot: 200         # bootstrap resamples for the MC quantile's standard error
+  n_jobs: -2
+  fit_strategy: 2
+  freeze_params: []
+  nominal_rate: 1050  # total rate at k = 1 (50 pos + 1000 neg at mu = 1); axis labels only
+  # Append only: seeds are indexed by list position. QR-trained scales (1, 2, 4) first.
+  scales: [1.0, 2.0, 4.0, 0.5, 0.25, 8.0, 0.125, 0.0625, 16.0, 32.0]
+  grid:
+    # Every mu is a point of train_quantile_regression's 201-point [-1, 5] scan grid (spacing 0.03),
+    # so each statistic is evaluated exactly at the true mu (checked at startup).
+    mu: [0.2, 0.5, 0.8, 1.1, 1.4, 2.0, 2.9]
+    nu: [-0.5, 0.0, 0.5]
+  # Statistics, scan grid and alpha levels are read from train_quantile_regression, so they match
+  # the QR models exactly. QR models for yield scale k are in qr_models_dir + "_x{k}" (k != 1).
+  qr_models_dir: "./output/train_quantile_regression/models/"
+  output:
+    results_path: "./output/sample_size_scaling_study/toys.csv"
+    summary_path: "./output/sample_size_scaling_study/summary.csv"
+    plots_dir: "./output/plots/sample_size_scaling_study"

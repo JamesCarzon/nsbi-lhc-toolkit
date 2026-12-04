@@ -1,6 +1,6 @@
 """Cutoff comparison vs. sample size (histogram model): high-statistics Monte Carlo quantiles of
 every QR statistic (LRS + the 16 FTS focus configs) against the asymptotic cutoffs -- wide focus
-(C_A) and Gaussian product (C_B) -- and against quantile regression.
+(C_A), Gaussian product (C_B) and Asimov width (C_S) -- and against quantile regression.
 
 Run via run_sample_size_scaling.py (never directly -- same loky per-worker-cache reason as
 ../quantile_regression/run_construction_study.py). Config: `sample_size_scaling_study`, with the
@@ -13,6 +13,9 @@ scaled model and, per toy, runs one profile scan over the QR scan grid and recor
   - every statistic at the true mu (each grid mu is a scan point, checked at startup),
   - log J_e at the truth and at (mu_true, nu_hat(mu_true)) (exact binned-model information,
     nsbi_common_utils.asymptotics), nu_hat(mu_true) in physical units (the QR feature) and mu_hat,
+  - per FTS statistic, the Asimov-width cutoff C_S at each level and log s_A, at the truth and at
+    (mu_true, nu_hat(mu_true)) (asymptotics.fts_cutoffs_asimov on the scan grid, profile within
+    SCAN_BOUNDS; columns cutoff_comparison.asimov_column(...) and {name}_log_sa_{hat,true}),
 appending one row to results_path. Toy t of cell c at scale index s always gets the same seed
 (SeedSequence(seed).spawn(n_scales)[s].spawn(n_cells)[c].spawn(n_toys)[t]), so `scales` is
 append-only, n_toys can be raised later, and a rerun resumes. Every toys*.csv next to
@@ -137,7 +140,7 @@ def _get_cached_model(fit_config_path, measurement, scale):
 
 def _process_one_toy(scale, mu_true, nu_true, toy_index, rng_seed,
                      fit_config_path, measurement, scan_param, scan_grid,
-                     fit_strategy, freeze_params, statistics_cfg,
+                     fit_strategy, freeze_params, statistics_cfg, alpha_levels,
                      results_path, fieldnames):
     """Throw one toy at (mu_true, nu_true) from the scale-k model, scan every statistic in one
     perform_multi_profile_scan call, and append its row (see module docstring)."""
@@ -167,6 +170,16 @@ def _process_one_toy(scale, mu_true, nu_true, toy_index, rng_seed,
            "log_je_hat": float(log_je_hat), "log_je_true": float(log_je_true)}
     for name, values in stat_values.items():
         row[f"{name}_at_null"] = float(values[idx])
+    # C_S at (mu_true, nu_hat(mu_true)) and at the truth: rows 0 and 1.
+    fts = {name: f for name, f in statistics.items() if f is not None}
+    cs, details, _ = asymptotics.fts_cutoffs_asimov(
+        model["model"], np.stack([theta_hat, true_param_vec]), scan_grid, fts,
+        [lvl["alpha"] for lvl in alpha_levels], model["idx_mu"], bounds=SCAN_BOUNDS, return_details=True)
+    for name in fts:
+        for j, point in enumerate(("hat", "true")):
+            row[f"{name}_log_sa_{point}"] = float(np.log(details[name]["s_A"][j]))
+            for lvl in alpha_levels:
+                row[cutoff_comparison.asimov_column(name, lvl["sigma"], point)] = float(cs[float(lvl["alpha"])][name][j])
     append_result_row(results_path, row, fieldnames)
 
 
@@ -257,6 +270,11 @@ def main():
     cells = [(mu, nu) for mu in mu_grid for nu in nu_grid]
     fieldnames = ["scale", "mu_true", "nu_true", "toy_index", "mu_hat", "nu_hat_null",
                   "log_je_hat", "log_je_true"] + [f"{name}_at_null" for name in statistics_cfg]
+    for name, focus in statistics_cfg.items():
+        if focus is not None:
+            fieldnames += [f"{name}_log_sa_hat", f"{name}_log_sa_true"] + [
+                cutoff_comparison.asimov_column(name, lvl["sigma"], point)
+                for point in ("hat", "true") for lvl in alpha_levels]
 
     completed = load_completed(results_files(results_path))
     tasks = []
@@ -284,7 +302,7 @@ def main():
                 executor.submit(_process_one_toy, scale, mu, nu, t, seed,
                                 cfg["histogram_fit_config"], cfg["measurement"], scan_param, scan_grid,
                                 cfg.get("fit_strategy", 2), cfg.get("freeze_params", []), statistics_cfg,
-                                results_path, fieldnames)
+                                alpha_levels, results_path, fieldnames)
                 for scale, mu, nu, t, seed in tasks
             ]
             for n_done, future in enumerate(as_completed(futures), start=1):

@@ -6,8 +6,11 @@ General:
                               - mu_ztautau
                               - mu_ttbar
                               - TES
-                              - JES
+                              # JES held at nominal (2026-10-08): unconstrained, its std (~1.5 pulls)
+                              # exceeds the [-1, 1] template range. Re-add here and to SCAN_BOUNDS
+                              # (quantile_regression/perform_construction_study.py) to float it again.
               POI  : mu_htautau
+              ConstrainNuisances : false   # no Gaussian(0, 1) penalty on NormPlusShape parameters
 
 Samples:
     - Name              : htautau

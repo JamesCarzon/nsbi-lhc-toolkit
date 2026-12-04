@@ -45,7 +45,7 @@ import sys
 # Shared modules (toy_study, ...) live one level up, in scripts/.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from toy_study import load_statistics_config
+from toy_study import load_statistics_config, load_scan_bounds, check_toy_fit_consistency
 
 hep.style.use(hep.style.ATLAS)
 
@@ -248,7 +248,7 @@ def _build_statistics(statistics_cfg):
 def _process_one_sample(sample_index, mu_true, tes_true, rng_seed,
                          fit_config_path, measurement, scan_param, scan_grid,
                          fit_strategy, freeze_params, statistics_cfg,
-                         results_path, fieldnames):
+                         results_path, fieldnames, bounds=None):
     """(ii)-(iv) for one (mu_true, tes_true) draw: throw a toy, evaluate every
     configured named statistic at the null hypothesis in ONE
     perform_multi_profile_scan call (shares the restricted-MLE fits across
@@ -261,6 +261,7 @@ def _process_one_sample(sample_index, mu_true, tes_true, rng_seed,
     true_param_vec = np.array(model["init_values"], dtype=float, copy=True)
     true_param_vec[model["idx_mu"]]  = mu_true
     true_param_vec[model["idx_tes"]] = tes_true
+    check_toy_fit_consistency(model, true_param_vec, freeze_params, bounds)
 
     # (ii) throw one toy at this true point
     rng = np.random.default_rng(rng_seed)
@@ -270,7 +271,7 @@ def _process_one_sample(sample_index, mu_true, tes_true, rng_seed,
     # (iii) evaluate every configured statistic at the null hypothesis (mu_true)
     _, stat_values = model["inference"].perform_multi_profile_scan(
         parameter_name=scan_param, grid=scan_grid, fit_strategy=fit_strategy,
-        freeze_params=freeze_params, statistics=statistics, nullHypothesis=mu_true)
+        freeze_params=freeze_params, statistics=statistics, nullHypothesis=mu_true, bounds=bounds)
 
     non_finite = [name for name, v in stat_values.items() if not np.isfinite(v)]
     if non_finite:
@@ -336,7 +337,7 @@ _ALPHA_CURVE_COLORS = ["crimson", "steelblue", "darkorange", "seagreen"]
 
 def generate_example_plots(fit_config_path, measurement, grid_points,
                             scan_param, scan_grid, scan_range, fit_strategy, freeze_params,
-                            statistics_cfg, alpha_levels, qr_models_dir, plots_dir):
+                            statistics_cfg, alpha_levels, qr_models_dir, plots_dir, bounds=None):
     """For each (mu_true, tes_true) point on toy_study.py's grid, throw one
     illustrative example toy, compute every configured statistic's NLL scan
     plus the restricted-MLE TES curve in ONE perform_multi_profile_scan call
@@ -366,7 +367,7 @@ def generate_example_plots(fit_config_path, measurement, grid_points,
 
         _, stat_values, rmle = model["inference"].perform_multi_profile_scan(
             parameter_name=scan_param, grid=scan_grid, fit_strategy=fit_strategy,
-            freeze_params=freeze_params, statistics=statistics, return_rmle=True)
+            freeze_params=freeze_params, statistics=statistics, return_rmle=True, bounds=bounds)
 
         for name in statistics_cfg:
             crit = qr_models[name].predict(np.column_stack([scan_grid, rmle["TES"]]))  # shape (n_scan, n_alpha)
@@ -407,6 +408,9 @@ def main():
     freeze_params = config_workflow.get("freeze_params", [])
     measurement   = config_workflow["measurement"]
     fit_config_path = config_workflow["histogram_fit_config"]
+    # The construction study's profile bounds: the QR is applied at TES_hat(mu) profiled within them.
+    bounds = load_scan_bounds(load_config(args.config)["construction_study"])
+    logger.info(f"Profile bounds: {bounds}")
 
     mu_prior_range  = tuple(config_workflow["priors"]["mu_htautau"])
     tes_prior_range = tuple(config_workflow["priors"]["TES"])
@@ -459,7 +463,7 @@ def main():
                 i, float(mu_draws[i]), float(tes_draws[i]), toy_seeds[i],
                 fit_config_path, measurement, scan_param, scan_grid,
                 fit_strategy, freeze_params, statistics_cfg,
-                results_path, fieldnames,
+                results_path, fieldnames, bounds,
             )
             for i in todo
         )
@@ -501,7 +505,7 @@ def main():
     generate_example_plots(
         fit_config_path, measurement, toy_grid_points,
         scan_param, scan_grid, scan_range, fit_strategy, freeze_params,
-        statistics_cfg, alpha_levels, models_dir, plots_dir,
+        statistics_cfg, alpha_levels, models_dir, plots_dir, bounds,
     )
 
     logger.info("train_quantile_regression workflow completed successfully.")

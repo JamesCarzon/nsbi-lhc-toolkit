@@ -286,13 +286,78 @@ def plot_scan_time_comparison(results_path, plots_dir):
     logger.info(f"Saved timing summary: {summary_path}")
 
 
+def insert_suffix(path, suffix):
+    """`path` with `suffix` inserted before the extension (or appended to a directory)."""
+    if not suffix:
+        return path
+    root, ext = os.path.splitext(path.rstrip("/"))
+    return f"{root}{suffix}{ext}" if ext else f"{path.rstrip('/')}{suffix}"
+
+
+# Fallback profile bounds when the config's construction_study block has no scan_bounds (see
+# load_scan_bounds, which every study reads them through). The true values must lie strictly inside:
+# with TES* = +-1 on bounds [-1, 1], TES_hat was clamped in about half the toys and mu_hat shifted by
+# 0.2-0.3 s.e. (output/archive/MANIFEST_20261014.md).
+SCAN_BOUNDS = {"TES": (-2.0, 2.0)}  # JES is not fitted (held at nominal, config_fit_histogram.yml)
+
+
+def load_scan_bounds(config_workflow, override=None):
+    """{name: (lo, hi)} profile bounds: the config's scan_bounds (SCAN_BOUNDS if absent), with each
+    "NAME=LO,HI" entry of `override` replacing that parameter's bounds."""
+    bounds = {name: tuple(float(v) for v in b)
+              for name, b in config_workflow.get("scan_bounds", SCAN_BOUNDS).items()}
+    for entry in override or []:
+        name, values = entry.split("=")
+        lo, hi = (float(v) for v in values.split(","))
+        bounds[name] = (lo, hi)
+    return bounds
+
+
 def yield_scale_path(path, yield_scale):
     """Output path for a run at `yield_scale`: unchanged at 1, otherwise with "_x{yield_scale}"
     inserted before the extension (or appended to a directory)."""
-    if yield_scale == 1:
-        return path
-    root, ext = os.path.splitext(path.rstrip("/"))
-    return f"{root}_x{yield_scale:g}{ext}" if ext else f"{path.rstrip('/')}_x{yield_scale:g}"
+    return path if yield_scale == 1 else insert_suffix(path, f"_x{yield_scale:g}")
+
+
+_consistency_reported = set()
+
+
+def check_toy_fit_consistency(model, true_param_vec, freeze_params=(), bounds=None):
+    """Guard against a nuisance that is varied in the toys but not estimated in the fit (the toy
+    ensemble would then not be one the procedure can cover). Raises if a parameter whose true value
+    differs from its nominal (`model["init_values"]`) is frozen in the fit, or if a fit bound
+    excludes the true value or pins it (lo == hi). Warns once per process when a true value sits on
+    a fit bound (the restricted MLE is then clamped in about half the toys, which biases the other
+    parameters through their correlations), and logs once the systematics of the workspace that are
+    not model parameters, i.e. held at their nominal template in both the toys and the fit."""
+    list_params = model["list_params"]
+    init = np.asarray(model["init_values"], dtype=float)
+    true_param_vec = np.asarray(true_param_vec, dtype=float)
+    freeze_params = set(freeze_params or ())
+    for name, (lo, hi) in (bounds or {}).items():
+        if name not in list_params:
+            raise ValueError(f"Fit bound on {name}, which is not a model parameter ({list_params}).")
+    for i, name in enumerate(list_params):
+        true_value = true_param_vec[i]
+        if true_value != init[i] and name in freeze_params:
+            raise ValueError(f"{name} is varied in the toys (true {true_value:g}, nominal {init[i]:g}) "
+                             f"but frozen in the fit.")
+        if bounds and name in bounds:
+            lo, hi = bounds[name]
+            if lo == hi or not lo <= true_value <= hi:
+                raise ValueError(f"Fit bounds {name} in [{lo:g}, {hi:g}] exclude or pin its true value {true_value:g}.")
+            key = ("on_bound", name, float(true_value))
+            if true_value in (lo, hi) and key not in _consistency_reported:
+                _consistency_reported.add(key)
+                logger.warning(f"True {name} = {true_value:g} lies on its fit bound [{lo:g}, {hi:g}]: the "
+                               f"restricted MLE is clamped in about half the toys, biasing the POI.")
+    if "nominal_in_both" not in _consistency_reported:
+        _consistency_reported.add("nominal_in_both")
+        modifiers = {mod["name"] for channel in model["model"].workspace["channels"]
+                     for sample in channel.get("samples", []) for mod in sample.get("modifiers", [])}
+        held = sorted(modifiers - set(list_params))
+        if held:
+            logger.info(f"Held at nominal in both toys and fit (not model parameters): {held}")
 
 
 def build_model(fit_config_path, measurement, yield_scale=1.0):

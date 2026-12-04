@@ -68,7 +68,8 @@ def train_qr_algorithm(
     parameters : np.ndarray
         Parameters of interest in the calibration set.
     algorithm : Union[str, Any]
-        Either 'cat-gb' for gradient boosted trees, or a custom algorithm (Any).
+        Either 'cat-gb' for gradient boosted trees, 'iqn' for an implicit quantile network
+        (nsbi_common_utils.iqn.IQNRegressor; algorithm_kwargs are its arguments), or a custom algorithm (Any).
         The latter must implement the `fit(X=..., y=...)` method.
         ('nn' is not supported by this lf2i-free adaptation -- see Raises below.)
     alpha : Union[float, Sequence[float]]
@@ -135,6 +136,12 @@ def train_qr_algorithm(
                 )
             test_statistics, parameters = _preprocess_train_quantile_regression(test_statistics, parameters, param_dim)
             algorithm.fit(X=parameters, y=test_statistics)
+        elif algorithm == "iqn":
+            # Implicit quantile network (nsbi_common_utils.iqn); algorithm_kwargs go to IQNRegressor.
+            from nsbi_common_utils.iqn import IQNFixedLevels
+            test_statistics, parameters = _preprocess_train_quantile_regression(test_statistics, parameters, param_dim)
+            algorithm = IQNFixedLevels(alpha=alpha if isinstance(alpha, float) else list(alpha), **algorithm_kwargs)
+            algorithm.fit(X=parameters, y=test_statistics)
         elif algorithm == 'nn':
             raise NotImplementedError(
                 "algorithm='nn' relied on lf2i.calibration.torch_utils (FeedForwardNN/"
@@ -143,7 +150,7 @@ def train_qr_algorithm(
                 "Use algorithm='cat-gb' or pass a pre-instantiated custom estimator."
             )
         else:
-            raise ValueError(f"Only 'cat-gb' or a custom algorithm (Any) are currently supported, got {algorithm}")
+            raise ValueError(f"Only 'cat-gb', 'iqn' or a custom algorithm (Any) are currently supported, got {algorithm}")
     else:
         test_statistics, parameters = _preprocess_train_quantile_regression(test_statistics, parameters, param_dim)
         algorithm.fit(X=parameters, y=test_statistics)

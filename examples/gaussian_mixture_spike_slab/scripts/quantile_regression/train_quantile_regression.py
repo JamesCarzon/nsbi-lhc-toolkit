@@ -71,13 +71,13 @@ NSBI_BOUNDS = {
     "nu_pull": (gmm_analytic.pull_from_nu(-0.5), gmm_analytic.pull_from_nu(0.5)),
 }
 
-# Applied to the histogram model too -- keeps nu_pull inside its physical/
-# trained domain, matching perform_construction_study.py's SCAN_BOUNDS and
+# Applied to the histogram model too -- keeps nu_pull inside
+# gmm_analytic.NU_FIT_RANGE (wider than the priors' nu range), matching perform_construction_study.py's SCAN_BOUNDS and
 # toy_study.py's identical constant. Previously left unbounded here while
 # perform_construction_study.py bounded the same parameter when evaluating
 # coverage against these QR models -- a train/test Migrad-conditions
 # mismatch between building the QR calibration pool and using it.
-SCAN_BOUNDS = {"nu_pull": (gmm_analytic.pull_from_nu(-0.5), gmm_analytic.pull_from_nu(0.5))}
+SCAN_BOUNDS = {"nu_pull": tuple(gmm_analytic.pull_from_nu(nu) for nu in gmm_analytic.NU_FIT_RANGE)}
 
 jax.config.update("jax_enable_x64", True)
 

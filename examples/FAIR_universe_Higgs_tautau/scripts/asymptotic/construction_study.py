@@ -11,7 +11,7 @@ from QR(mu_i, TES_hat(mu_i)) to (see nsbi_common_utils.asymptotics):
   - LRS: chi2_1^{-1}(alpha) (Wilks);
   - FTS: chi2_1^{-1}(alpha) + log 2 pi - log J_e(theta_hat(mu_i)) + 2 log f(mu_i), with theta_hat(mu_i)
     the restricted MLE of all parameters at mu_i, J_e the effective Fisher information of mu_htautau
-    against all other parameters of the binned model (mu_ttbar, mu_ztautau free; JES, TES constrained),
+    against all other parameters of the binned model (mu_ttbar, mu_ztautau, TES; JES held at nominal),
     and f the statistic's focus density.
 
 Outputs are the construction_study paths with "_asymptotic" inserted. The script also draws
@@ -32,6 +32,22 @@ with the focus moment-matched to a Gaussian). Several can be given: each toy is 
 every approximation's intervals are built from that scan and written to its own outputs (each
 resumed independently). Non-default approximations write to "_asymptotic_{approximation}" paths
 instead of "_asymptotic".
+
+"asimov" is C_S, the Asimov-width cutoff ("New cutoff" note; asymptotics.fts_cutoffs_asimov): per scan
+point mu_i, the profile KL K(mu) of the Asimov data at theta_hat(mu_i) (profiled within SCAN_BOUNDS,
+like the observed scan) gives the Asimov FTS lam_fA on the scan grid, the Asimov width s_A solves
+T_s(mu_i; 0) = lam_fA, and the cutoff is the quantile of T_{s_A}(mu_i; Z): closed form (eq. (1)) for a
+Gaussian (df = inf) focus, exact grid computation for the Student-t foci. LRS stays Wilks.
+
+--scan_bounds NAME=LO,HI overrides the profile bounds (config scan_bounds, default SCAN_BOUNDS) for both
+the observed scan and the Asimov profile, with outputs suffixed by the overridden bounds (e.g.
+"_bTES-2to2"); --cells restricts the run to some (mu, TES) grid points with the full grid's toy seeds.
+
+Splitting one study across hosts (the CSVs are appended to, which is unsafe from several hosts over NFS):
+run each host's share with --cells and its own --output_tag TAG, which writes only the results CSV, to
+"<results>_part-TAG.csv" (no summaries). Then --merge_parts concatenates every part into the main results
+CSV (dropping duplicate toys), moves the parts to a parts/ directory next to it, and writes the
+summaries and plots as --plot_only does.
 """
 
 import os
@@ -44,10 +60,12 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import gc
+import glob
 import argparse
 import logging
 
 import numpy as np
+import pandas as pd
 import matplotlib.pyplot as plt
 from joblib.externals.loky import get_reusable_executor
 from concurrent.futures import as_completed
@@ -62,18 +80,21 @@ import sys
 _SCRIPTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path[:0] = [_SCRIPTS_DIR, os.path.join(_SCRIPTS_DIR, "quantile_regression")]
 
-from toy_study import build_model, load_config, append_result_row, load_statistics_config, yield_scale_path
+from toy_study import (build_model, load_config, append_result_row, load_statistics_config, yield_scale_path,
+                       insert_suffix, check_toy_fit_consistency)
 from train_quantile_regression import _cap_n_jobs_by_memory, _build_statistics
 import perform_construction_study as qr_study
 from perform_construction_study import (
     SCAN_BOUNDS, MU_FLOOR, _MAX_CONCURRENT_BUILDS, _GC_EVERY_N_TOYS, _init_worker, _construct_ci,
-    load_completed, summarize_and_plot,
+    load_completed, summarize_and_plot, add_bounds_and_cells_args, load_scan_bounds, scan_bounds_suffix,
+    parse_cells,
 )
 from sample_size_scaling import _parse_name
 
 logger = logging.getLogger(__name__)
 
 QR_COLOR = "#52514e"
+APPROXIMATION_LABEL = {"wide": "$C_A$", "product": "$C_B$", "asimov": "$C_S$"}
 FORMULA_COLOR = "#2a78d6"
 
 
@@ -89,12 +110,37 @@ def parse_args():
     parser.add_argument("--yield_scale", type=float, default=1.0,
                         help="Multiply every histogram yield by this factor (sample size x yield_scale); "
                              "outputs get an '_x{yield_scale}' suffix.")
-    parser.add_argument("--approximation", choices=["wide", "product"], nargs="+", default=["wide"],
-                        help="FTS cutoff(s): wide-focus C_A (default) and/or Gaussian-product C_B. Several "
-                             "are computed from the same scan per toy, each written to its own outputs.")
+    parser.add_argument("--approximation", choices=["wide", "product", "asimov"], nargs="+", default=["asimov"],
+                        help="FTS cutoff(s): Asimov-width C_S (default; the only one reported since 2026-10-14), "
+                             "wide-focus C_A and/or Gaussian-product C_B. Several are computed from the same scan "
+                             "per toy, each written to its own outputs.")
     parser.add_argument("--plot_only", action="store_true",
                         help="Only redo the summaries, boxplots and cutoff comparison from the results CSV.")
+    parser.add_argument("--output_tag", type=str, default=None,
+                        help="Write the results to '<results>_part-TAG' and skip the summaries (one host's share "
+                             "of a split run; see --merge_parts).")
+    parser.add_argument("--merge_parts", action="store_true",
+                        help="Merge every '<results>_part-*' CSV into the main results, then summarize and plot.")
+    add_bounds_and_cells_args(parser)
     return parser.parse_args()
+
+
+def merge_parts(results_path):
+    """Concatenate results_path (if present) and every '<results_path>_part-*' CSV into results_path,
+    dropping duplicate (mu_true, tes_true, toy_index) rows, and move the parts to a parts/ directory."""
+    root, ext = os.path.splitext(results_path)
+    parts = sorted(glob.glob(f"{root}_part-*{ext}"))
+    if not parts:
+        logger.info(f"No parts to merge for {results_path}.")
+        return
+    frames = ([pd.read_csv(results_path)] if os.path.exists(results_path) else []) + [pd.read_csv(p) for p in parts]
+    merged = pd.concat(frames, ignore_index=True).drop_duplicates(["mu_true", "tes_true", "toy_index"])
+    merged.to_csv(results_path, index=False)
+    parts_dir = os.path.join(os.path.dirname(results_path), "parts")
+    os.makedirs(parts_dir, exist_ok=True)
+    for p in parts:
+        os.replace(p, os.path.join(parts_dir, os.path.basename(p)))
+    logger.info(f"Merged {len(parts)} parts into {results_path} ({len(merged)} toys); parts moved to {parts_dir}.")
 
 
 def asymptotic_path(path, yield_scale=1.0, approximation="wide"):
@@ -118,10 +164,16 @@ def _focus_moments(focus):
     return _focus_moments_cache[key]
 
 
-def asymptotic_crit(model, theta_hat, scan_grid, statistics, alpha, approximation="wide"):
+def asymptotic_crit(model, theta_hat, scan_grid, statistics, alpha, approximation="wide", nodes=None,
+                    bounds=SCAN_BOUNDS):
     """{name: critical value at every scan point} at level alpha. theta_hat: (n_scan, P) restricted
     MLE of all parameters (ordered as model["list_params"]) at each scan point. FTS cutoffs use the
-    wide-focus (C_A) or Gaussian-product (C_B) approximation."""
+    wide-focus (C_A), Gaussian-product (C_B) or Asimov-width (C_S) approximation. For C_S, ``nodes`` is
+    the observed statistic's scan grid (the quadrature nodes; default ``scan_grid``), and ``scan_grid``
+    the tested points, which must match theta_hat's rows."""
+    if approximation == "asimov":
+        return asimov_crit(model, theta_hat, scan_grid if nodes is None else nodes, statistics, [alpha],
+                           bounds)[float(alpha)]
     log_je = np.log(asymptotics.effective_information(
         asymptotics.expected_information(model["model"], theta_hat), model["idx_mu"]))
     crit = {}
@@ -134,6 +186,14 @@ def asymptotic_crit(model, theta_hat, scan_grid, statistics, alpha, approximatio
             else:
                 crit[name] = asymptotics.fts_cutoff_gaussian_product(alpha, log_je, scan_grid, *_focus_moments(focus))
     return crit
+
+
+def asimov_crit(model, theta_hat, nodes, statistics, alphas, bounds=SCAN_BOUNDS):
+    """{alpha: {name: C_S at every row of theta_hat}} (asymptotics.fts_cutoffs_asimov), with the Asimov
+    profile bounded like the observed scan (`bounds`). K does not depend on alpha, so callers
+    needing several levels should pass them all at once."""
+    return asymptotics.fts_cutoffs_asimov(model["model"], theta_hat, nodes, statistics, alphas,
+                                          model["idx_mu"], bounds=bounds)
 
 
 _worker_cache = {}
@@ -154,7 +214,7 @@ def _get_cached_model(fit_config_path, measurement, yield_scale=1.0):
 def _process_one_toy(mu_true, tes_true, toy_index, rng_seed,
                       fit_config_path, measurement, scan_param, scan_grid,
                       fit_strategy, freeze_params, statistics_cfg, alpha_levels,
-                      results_paths, fieldnames, yield_scale=1.0):
+                      results_paths, fieldnames, yield_scale=1.0, bounds=SCAN_BOUNDS):
     """One toy at one grid point: throw it (same seed as the QR run), scan every statistic in one
     perform_multi_profile_scan call, and for each {approximation: results_path} in results_paths (the
     approximations still missing this toy) build one interval per (statistic, level) from that
@@ -167,6 +227,7 @@ def _process_one_toy(mu_true, tes_true, toy_index, rng_seed,
     true_param_vec = np.array(model["init_values"], dtype=float, copy=True)
     true_param_vec[model["idx_mu"]] = mu_true
     true_param_vec[model["idx_tes"]] = tes_true
+    check_toy_fit_consistency(model, true_param_vec, freeze_params, bounds)
 
     rng = np.random.default_rng(rng_seed)
     toy = model["model"].throw_toy(true_param_vec, rng)
@@ -175,13 +236,17 @@ def _process_one_toy(mu_true, tes_true, toy_index, rng_seed,
     scan_points, stat_values, rmle = model["inference"].perform_multi_profile_scan(
         parameter_name=scan_param, grid=scan_grid, fit_strategy=fit_strategy,
         freeze_params=freeze_params, statistics=statistics, return_rmle=True,
-        bounds=SCAN_BOUNDS)
+        bounds=bounds)
     theta_hat = np.column_stack([rmle[name] for name in model["list_params"]])  # (n_scan, P)
 
+    asimov = (asimov_crit(model, theta_hat, scan_grid, statistics, [lvl["alpha"] for lvl in alpha_levels], bounds)
+              if "asimov" in results_paths else None)
     for approximation, results_path in results_paths.items():
         row = {"mu_true": mu_true, "tes_true": tes_true, "toy_index": toy_index}
         for lvl in alpha_levels:
-            crit = asymptotic_crit(model, theta_hat, scan_grid, statistics, lvl["alpha"], approximation)
+            crit = (asimov[float(lvl["alpha"])] if approximation == "asimov" else
+                    asymptotic_crit(model, theta_hat, scan_grid, statistics, lvl["alpha"], approximation,
+                                    bounds=bounds))
             for name in statistics:
                 lo, hi, length, covered = _construct_ci(scan_points, stat_values[name], crit[name], mu_true, floor=MU_FLOOR)
                 prefix = f"{name}_{lvl['sigma']}sigma"
@@ -198,7 +263,7 @@ def _process_one_toy(mu_true, tes_true, toy_index, rng_seed,
 
 
 def plot_cutoff_comparison(model, statistics_cfg, alpha_levels, mu_grid, tes_grid, scan_grid,
-                           qr_models_dir, plots_dir, approximation="wide"):
+                           qr_models_dir, plots_dir, approximation="wide", bounds=SCAN_BOUNDS):
     """Per level: one panel per statistic (LRS on its own row, then FTS with rows = focus std and
     columns = focus df), asymptotic (blue) and QR (grey) critical values vs. mu_htautau at each true
     TES; panels in a row (one focus std) share a y-axis."""
@@ -233,7 +298,8 @@ def plot_cutoff_comparison(model, statistics_cfg, alpha_levels, mu_grid, tes_gri
                     theta = np.tile(np.asarray(model["init_values"], float), (len(mu), 1))
                     theta[:, model["idx_mu"]] = mu
                     theta[:, model["idx_tes"]] = tes
-                    formula = asymptotic_crit(model, theta, mu, {name: statistics[name]}, lvl["alpha"], approximation)[name]
+                    formula = asymptotic_crit(model, theta, mu, {name: statistics[name]}, lvl["alpha"], approximation,
+                                              nodes=scan_grid, bounds=bounds)[name]
                     qr = qr_models[name].predict(np.column_stack([mu, np.full(len(mu), tes)]))[:, i_lvl]
                     ax.plot(mu, qr, color=QR_COLOR, linewidth=1.0)
                     ax.plot(mu, formula, color=FORMULA_COLOR, linewidth=1.2)
@@ -245,7 +311,7 @@ def plot_cutoff_comparison(model, statistics_cfg, alpha_levels, mu_grid, tes_gri
                     ax.set_ylabel(f"{lvl['sigma']}$\\sigma$ cutoff", fontsize=9)
             handles = [plt.Line2D([], [], color=QR_COLOR, linewidth=1.0, label="QR, one line per true TES"),
                        plt.Line2D([], [], color=FORMULA_COLOR, linewidth=1.2,
-                                  label="asymptotic (Wilks / eq. (9)), one line per true TES")]
+                                  label=f"asymptotic (Wilks / {APPROXIMATION_LABEL[approximation]}), one line per true TES")]
             fig.tight_layout(rect=(0, 0, 1, 1 - 0.9 / fig.get_figheight()))
             fig.suptitle(f"Critical values at {lvl['sigma']}$\\sigma$: asymptotic vs. QR "
                          f"(true TES $\\in$ {{{', '.join(f'{t:g}' for t in tes_grid)}}})",
@@ -284,19 +350,30 @@ def main():
     if yield_scale != 1:
         logger.info(f"Histogram yields scaled by {yield_scale:g}")
 
+    bounds = load_scan_bounds(config_workflow, args.scan_bounds)
+    suffix = scan_bounds_suffix(config_workflow, bounds)
+    cells = parse_cells(args.cells)
+    logger.info(f"Profile bounds: {bounds}" + (f" (outputs suffixed {suffix})" if suffix else ""))
+
     output = config_workflow["output"]
     approximations = list(dict.fromkeys(args.approximation))
     paths = {approx: {
-        "results": asymptotic_path(output["results_path"], yield_scale, approx),
-        "summary": asymptotic_path(output["summary_path"], yield_scale, approx),
-        "paired": asymptotic_path(output.get(
+        "results": insert_suffix(asymptotic_path(output["results_path"], yield_scale, approx), suffix),
+        "summary": insert_suffix(asymptotic_path(output["summary_path"], yield_scale, approx), suffix),
+        "paired": insert_suffix(asymptotic_path(output.get(
             "paired_summary_path", os.path.join(os.path.dirname(output["summary_path"]), "paired_construction_summary.csv")),
-            yield_scale, approx),
-        "plots": asymptotic_path(output["plots_dir"], yield_scale, approx),
+            yield_scale, approx), suffix),
+        "plots": insert_suffix(asymptotic_path(output["plots_dir"], yield_scale, approx), suffix),
     } for approx in approximations}
+    if args.output_tag:
+        for approx in approximations:
+            paths[approx]["results"] = insert_suffix(paths[approx]["results"], f"_part-{args.output_tag}")
+    if args.merge_parts:
+        for approx in approximations:
+            merge_parts(paths[approx]["results"])
     qr_models_dir = yield_scale_path(config_workflow["qr_models_dir"], yield_scale)
 
-    if not args.plot_only:
+    if not (args.plot_only or args.merge_parts):
         n_jobs_config = args.n_jobs if args.n_jobs is not None else config_workflow.get("n_jobs", -2)
         if args.n_jobs is not None:
             n_jobs = _select_n_jobs(n_jobs_config)
@@ -324,6 +401,8 @@ def main():
             for toy_index in range(n_toys):
                 rng_seed = child_seeds[flat_counter]
                 flat_counter += 1
+                if cells is not None and (mu_true, tes_true) not in cells:
+                    continue
                 missing = {approx: paths[approx]["results"] for approx in approximations
                            if (mu_true, tes_true, toy_index) not in completed[approx]}
                 if missing:
@@ -342,7 +421,7 @@ def main():
                         _process_one_toy, mu_true, tes_true, toy_index, rng_seed,
                         fit_config_path, measurement, scan_param, scan_grid,
                         fit_strategy, freeze_params, statistics_cfg, alpha_levels,
-                        missing, fieldnames, yield_scale,
+                        missing, fieldnames, yield_scale, bounds,
                     )
                     for mu_true, tes_true, toy_index, rng_seed, missing in tasks
                 ]
@@ -353,6 +432,9 @@ def main():
                     if n_done % 10 == 0 or n_done == len(futures):
                         logger.info(f"Completed {n_done}/{len(futures)} toys")
 
+    if args.output_tag:
+        logger.info(f"Part {args.output_tag} done; merge with --merge_parts once every part has finished.")
+        return
     model = None
     for approx in approximations:
         logger.info(f"Aggregating summary statistics ({approx}).")
@@ -363,7 +445,7 @@ def main():
             logger.info(f"Plotting asymptotic ({approx}) vs. QR critical values (QR models: {qr_models_dir}).")
             model = model or build_model(fit_config_path, measurement, yield_scale)
             plot_cutoff_comparison(model, statistics_cfg, alpha_levels, mu_grid, tes_grid, scan_grid,
-                                   qr_models_dir, paths[approx]["plots"], approx)
+                                   qr_models_dir, paths[approx]["plots"], approx, bounds)
         else:
             logger.warning(f"No QR models at {qr_models_dir}; skipping the QR comparison figure.")
     logger.info("Asymptotic construction study completed successfully.")

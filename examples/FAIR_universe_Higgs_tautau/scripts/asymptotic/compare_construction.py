@@ -1,6 +1,6 @@
-"""Compare the construction studies run with QR, wide-focus (C_A) and Gaussian-product (C_B) critical
-values, at every sample-size (yield) scale that has results. All three are paired toy by toy (same
-seeds), so differences are the critical values' alone.
+"""Compare the construction studies run with QR and Asimov-width (C_S; Wilks for LRS) critical values,
+at the nominal sample size. Both are paired toy by toy (same seeds), so differences are the critical
+values' alone. Summaries of C_A / C_B or other yield scales, if present, are ignored (2026-10-14).
 
 Reads every construction summary next to the construction_study block's summary_path
 (nsbi_common_utils.cutoff_comparison.discover_construction_summaries) and writes
@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Compare QR / C_A / C_B construction studies across scales.")
+    parser = argparse.ArgumentParser(description="Compare QR and C_S construction studies.")
     parser.add_argument("--config", type=str, default="config.pipeline.yaml")
     args = parser.parse_args()
 
@@ -39,7 +39,8 @@ def main():
     alpha_levels = full_config["train_quantile_regression"]["quantile_regression"]["alpha_levels"]
 
     summary_path = cfg["output"]["summary_path"]
-    entries = cutoff_comparison.discover_construction_summaries(summary_path)
+    entries = [e for e in cutoff_comparison.discover_construction_summaries(summary_path)
+               if e[0] in ("QR", "C_S") and e[1] == 1]
     for method, scale, path in entries:
         logger.info(f"{method:>3} at scale {scale:g}: {path}")
     table = cutoff_comparison.compare_construction(entries, "tes_true", statistic_names, alpha_levels)

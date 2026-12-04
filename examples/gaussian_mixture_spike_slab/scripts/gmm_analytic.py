@@ -56,6 +56,14 @@ def background_mean(nu):
 NU0 = 0.0
 NU_DELTA = 0.5
 
+# Bounds on physical nu in every histogram-model fit/scan (SCAN_BOUNDS in toy_study.py,
+# train_quantile_regression.py, perform_construction_study.py). Wider than the (-0.5, 0.5) range
+# toys are thrown over: with the nu_pull constraint removed (ConstrainNuisances: false), nu_hat's
+# spread is ~0.5 (std ~0.94 pulls), and +-0.5 left 23% of restricted fits at the true mu on a
+# bound (+-1.5: ~3%; 2026-10-08 check, 40 toys). Outside +-0.5 the templates are extrapolated
+# exponentially (RooFit strategy 5).
+NU_FIT_RANGE = (-1.5, 1.5)
+
 
 def pull_from_nu(nu):
     """Physical nu -> the dimensionless 'nu_pull' fit parameter actually
