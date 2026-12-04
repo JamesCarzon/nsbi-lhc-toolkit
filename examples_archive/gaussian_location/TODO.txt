@@ -1,3 +1,0 @@
-TODO
-- populate this directory with a simple gaussian case (unknown mean POI and unknown var NP)
-- let's use $\Theta=[0, 5)\times(1, 3)$ as the given range on params

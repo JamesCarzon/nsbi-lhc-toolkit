@@ -9,7 +9,7 @@ __all__ = [
     'workspace_builder',
     'models',
     'asymptotics',
-    'cutoff_comparison',
+    'trunct',
 ]
 
 def __getattr__(name):
